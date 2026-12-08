@@ -1,0 +1,377 @@
+/**
+ * Read-only normalization and error classification for `agy --output-format json --print /usage`.
+ *
+ * Follows the CloudCLI Antigravity fork quota data model while explicitly preserving
+ * missing or malformed fields as `null` instead of coercing them into `0%`.
+ */
+
+import type {
+  AntigravityQuotaData,
+  QuotaBucket,
+  QuotaErrorCode,
+  QuotaGroup,
+  ResetCredit,
+} from './types.js';
+
+type JsonRecord = Record<string, unknown>;
+
+export type NormalizedQuotaResult =
+  | { ok: true; quota: AntigravityQuotaData }
+  | { ok: false; errorCode: QuotaErrorCode; error: string };
+
+const BANKED_RESET_LINE_PATTERN = /(\d+)\s+banked\s+(.+?)\s+available\s+\((.+?)\)/;
+
+const NOT_LOGGED_IN_PATTERN =
+  /not\s+logged\s+in|login\s+required|please\s+log\s*in|sign\s*in\s+required|unauthenticated|authentication\s+required|re-?authenticate|no\s+(?:valid\s+)?credentials|oauth\s+(?:login|token|flow|required)|token\s+expired|run\s+[`'"]?agy[`'"]?\s+to\s+log\s*in|interactive\s+login/i;
+
+const TIMEOUT_PATTERN = /timed?\s*out|ETIMEDOUT/i;
+
+function readRecord(value: unknown): JsonRecord | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : null;
+}
+
+function readOptionalString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Parses `remaining_fraction` strictly without turning `null`, `undefined`, `""`,
+ * booleans, or non-numeric strings into `0`.
+ */
+export function parseRemainingFraction(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.max(0, Math.min(1, value));
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return null;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed)) {
+      return Math.max(0, Math.min(1, parsed));
+    }
+  }
+  return null;
+}
+
+function parseResetTime(value: unknown): string | null {
+  const raw = readOptionalString(value);
+  if (!raw) return null;
+  const parsed = Date.parse(raw);
+  if (!Number.isFinite(parsed)) return null;
+  return raw;
+}
+
+function readResetExpiryTime(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  const normalized = text.trim().replace(/^expires?\s+/i, '');
+  if (!normalized || /^no expiration$/i.test(normalized)) return undefined;
+  const parsed = Date.parse(normalized);
+  return Number.isNaN(parsed) ? undefined : new Date(parsed).toISOString();
+}
+
+function normalizeBankedResetEntry(
+  entry: unknown,
+  index: number,
+  fallbackScope: string | undefined,
+  nowMs: number,
+): ResetCredit | null {
+  const record = readRecord(entry);
+  if (!record) return null;
+  const scope =
+    readOptionalString(record.provider) ??
+    readOptionalString(record.group) ??
+    readOptionalString(record.kind) ??
+    fallbackScope;
+  const expireTime = readResetExpiryTime(
+    readOptionalString(record.expires_at) ?? readOptionalString(record.expire_time),
+  );
+  const expired = expireTime ? Date.parse(expireTime) <= nowMs : false;
+  return {
+    id: readOptionalString(record.reset_id) ?? `banked-${scope ?? 'unknown'}-${index}`,
+    resetType: scope ?? 'all',
+    available: record.is_claimed !== true && !expired,
+    ...(expireTime ? { expireTime } : {}),
+  };
+}
+
+function extractBankedResetsFromPayload(raw: JsonRecord, nowMs: number): ResetCredit[] {
+  const credits: ResetCredit[] = [];
+  const command = readRecord(raw.command);
+  const data = readRecord(command?.data);
+  const topLevel = Array.isArray(data?.banked_resets) ? data.banked_resets : [];
+  topLevel.forEach((entry) => {
+    const credit = normalizeBankedResetEntry(entry, credits.length, undefined, nowMs);
+    if (credit) credits.push(credit);
+  });
+
+  const groupsRaw = Array.isArray(data?.groups) ? data.groups : [];
+  for (const groupValue of groupsRaw) {
+    const group = readRecord(groupValue);
+    if (!group) continue;
+    const groupName = readOptionalString(group.name);
+    const groupResets = Array.isArray(group.banked_resets) ? group.banked_resets : [];
+    for (const entry of groupResets) {
+      const credit = normalizeBankedResetEntry(entry, credits.length, groupName, nowMs);
+      if (credit) credits.push(credit);
+    }
+  }
+  return credits;
+}
+
+function extractBankedResetsFromText(response: string | undefined): ResetCredit[] {
+  if (!response) return [];
+  const credits: ResetCredit[] = [];
+  for (const line of response.split(/\r?\n/)) {
+    const match = BANKED_RESET_LINE_PATTERN.exec(line);
+    if (!match) continue;
+    const count = Math.max(1, Number.parseInt(match[1], 10) || 1);
+    const scope = match[2].trim();
+    if (!scope) continue;
+    const expireTime = readResetExpiryTime(match[3]);
+    credits.push({
+      id: `banked-${scope}-${credits.length}`,
+      resetType: scope,
+      available: true,
+      remaining: count,
+      ...(expireTime ? { expireTime } : {}),
+    });
+  }
+  return credits;
+}
+
+function extractBankedResetCredits(raw: JsonRecord, nowMs: number): ResetCredit[] {
+  const fromPayload = extractBankedResetsFromPayload(raw, nowMs);
+  if (fromPayload.length > 0) return fromPayload;
+  return extractBankedResetsFromText(readOptionalString(raw.response));
+}
+
+/**
+ * Strips potential bearer tokens, JWTs, OAuth tokens, and secret key-value pairs
+ * before any error message is returned to the UI or written to logs.
+ */
+export function sanitizeErrorMessage(message: string): string {
+  const cleaned = message
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bya29\.[A-Za-z0-9._-]+\b/g, '[REDACTED_TOKEN]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
+    .replace(
+      /(access_token|refresh_token|id_token|api_key|authorization|secret|password)\s*[:=]\s*["']?[^\s"',}]+["']?/gi,
+      '$1=[REDACTED]',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > 260 ? `${cleaned.slice(0, 257)}...` : cleaned;
+}
+
+function normalizeBucket(bucketValue: unknown, groupIndex: number, bucketIndex: number): QuotaBucket | null {
+  const bucket = readRecord(bucketValue);
+  if (!bucket) return null;
+
+  const missingFields: string[] = [];
+  const rawId = readOptionalString(bucket.id);
+  const id = rawId ?? `group-${groupIndex}-bucket-${bucketIndex}`;
+  if (!rawId) missingFields.push('id');
+
+  const name = readOptionalString(bucket.name) ?? null;
+  if (!name) missingFields.push('name');
+
+  const windowValue = readOptionalString(bucket.window) ?? null;
+  if (!windowValue) missingFields.push('window');
+
+  const remainingFraction = parseRemainingFraction(bucket.remaining_fraction);
+  if (remainingFraction === null) missingFields.push('remaining_fraction');
+
+  const resetTime = parseResetTime(bucket.reset_time);
+  if (resetTime === null) missingFields.push('reset_time');
+
+  const description = readOptionalString(bucket.description);
+  const modelScope = readOptionalString(bucket.model_scope ?? bucket.modelScope);
+
+  return {
+    id,
+    name,
+    ...(description ? { description } : {}),
+    window: windowValue,
+    ...(modelScope ? { modelScope } : {}),
+    remainingFraction,
+    remainingPercent: remainingFraction === null ? null : Math.round(remainingFraction * 100),
+    resetTime,
+    missingFields,
+  };
+}
+
+function normalizeGroup(groupValue: unknown, groupIndex: number): QuotaGroup | null {
+  const group = readRecord(groupValue);
+  if (!group) return null;
+
+  const missingFields: string[] = [];
+  const rawName = readOptionalString(group.name);
+  if (!rawName) missingFields.push('name');
+
+  const description = readOptionalString(group.description);
+  const rawBuckets = Array.isArray(group.buckets) ? group.buckets : null;
+  if (!rawBuckets) {
+    missingFields.push('buckets');
+  }
+
+  const buckets = (rawBuckets ?? [])
+    .map((bucketValue, bucketIndex) => normalizeBucket(bucketValue, groupIndex, bucketIndex))
+    .filter((bucket): bucket is QuotaBucket => bucket !== null);
+
+  if (rawBuckets && buckets.length === 0) {
+    missingFields.push('buckets');
+  }
+
+  return {
+    name: rawName ?? `Model Group ${groupIndex + 1}`,
+    ...(description ? { description } : {}),
+    buckets,
+    missingFields,
+  };
+}
+
+/**
+ * Normalizes the parsed JSON output of `agy --output-format json --print /usage`.
+ */
+export function normalizeQuotaPayload(rawValue: unknown, nowMs: number): NormalizedQuotaResult {
+  const raw = readRecord(rawValue);
+  if (!raw) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_RESPONSE',
+      error: 'Antigravity CLI returned an unexpected non-object response.',
+    };
+  }
+
+  const status = readOptionalString(raw.status);
+  const rawError = readOptionalString(raw.error) ?? readOptionalString(raw.response);
+  if (status && status.toUpperCase() !== 'SUCCESS') {
+    const combined = rawError ?? `Antigravity CLI returned status ${status}.`;
+    if (NOT_LOGGED_IN_PATTERN.test(combined)) {
+      return {
+        ok: false,
+        errorCode: 'NOT_LOGGED_IN',
+        error: 'Antigravity CLI is not logged in. Run `agy` in your terminal to sign in.',
+      };
+    }
+    return {
+      ok: false,
+      errorCode: 'EXECUTION_FAILED',
+      error: sanitizeErrorMessage(combined),
+    };
+  }
+
+  const command = readRecord(raw.command);
+  const data = readRecord(command?.data);
+  const groupsRaw = data?.groups;
+
+  if (!Array.isArray(groupsRaw) || groupsRaw.length === 0) {
+    const responseText = readOptionalString(raw.response);
+    if (responseText && NOT_LOGGED_IN_PATTERN.test(responseText)) {
+      return {
+        ok: false,
+        errorCode: 'NOT_LOGGED_IN',
+        error: 'Antigravity CLI is not logged in. Run `agy` in your terminal to sign in.',
+      };
+    }
+    return {
+      ok: false,
+      errorCode: 'EMPTY_QUOTA',
+      error: 'Antigravity CLI did not return any quota model groups.',
+    };
+  }
+
+  const groups = groupsRaw
+    .map((groupValue, index) => normalizeGroup(groupValue, index))
+    .filter((group): group is QuotaGroup => group !== null);
+
+  if (groups.length === 0) {
+    return {
+      ok: false,
+      errorCode: 'EMPTY_QUOTA',
+      error: 'Antigravity CLI returned no readable quota model groups.',
+    };
+  }
+
+  const description = readOptionalString(data?.description);
+  const resetCredits = extractBankedResetCredits(raw, nowMs);
+
+  return {
+    ok: true,
+    quota: {
+      ...(description ? { description } : {}),
+      groups,
+      updatedAt: new Date(nowMs).toISOString(),
+      partitioning: 'model-family',
+      ...(resetCredits.length > 0 ? { resetCredits: { credits: resetCredits } } : {}),
+    },
+  };
+}
+
+/**
+ * Classifies a subprocess or JSON parse error into a stable, sanitized error code.
+ */
+export function classifyAgyError(error: unknown): { errorCode: QuotaErrorCode; error: string } {
+  const err = (error && typeof error === 'object' ? error : null) as
+    | {
+        code?: string | number;
+        killed?: boolean;
+        signal?: string | null;
+        stderr?: string | Buffer;
+        stdout?: string | Buffer;
+        message?: string;
+      }
+    | null;
+
+  const stderrText =
+    typeof err?.stderr === 'string'
+      ? err.stderr
+      : Buffer.isBuffer(err?.stderr)
+        ? err.stderr.toString('utf8')
+        : '';
+  const stdoutText =
+    typeof err?.stdout === 'string'
+      ? err.stdout
+      : Buffer.isBuffer(err?.stdout)
+        ? err.stdout.toString('utf8')
+        : '';
+  const messageText = typeof err?.message === 'string' ? err.message : String(error ?? '');
+  const combined = `${stderrText}\n${stdoutText}\n${messageText}`;
+
+  if (err?.code === 'ENOENT') {
+    return {
+      errorCode: 'CLI_NOT_FOUND',
+      error: 'Antigravity CLI (`agy`) was not found on this host.',
+    };
+  }
+
+  if (
+    err?.killed === true ||
+    err?.signal === 'SIGTERM' ||
+    err?.signal === 'SIGKILL' ||
+    err?.code === 'ETIMEDOUT' ||
+    TIMEOUT_PATTERN.test(combined)
+  ) {
+    return {
+      errorCode: 'TIMEOUT',
+      error: 'Antigravity quota query timed out. Please try refreshing again.',
+    };
+  }
+
+  if (NOT_LOGGED_IN_PATTERN.test(combined)) {
+    return {
+      errorCode: 'NOT_LOGGED_IN',
+      error: 'Antigravity CLI is not logged in or the session expired. Run `agy` to sign in.',
+    };
+  }
+
+  const detailSource = stderrText.trim() || messageText.trim() || 'Unable to query Antigravity quota.';
+  return {
+    errorCode: 'EXECUTION_FAILED',
+    error: sanitizeErrorMessage(detailSource),
+  };
+}

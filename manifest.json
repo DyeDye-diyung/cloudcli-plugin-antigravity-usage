@@ -1,0 +1,13 @@
+{
+  "name": "antigravity-usage",
+  "displayName": "Antigravity Usage",
+  "version": "1.0.0",
+  "description": "Live Antigravity model-group quota limits and local session token activity.",
+  "author": "DyeDye-diyung",
+  "icon": "icon.svg",
+  "type": "module",
+  "slot": "tab",
+  "entry": "dist/index.js",
+  "server": "dist/server.js",
+  "permissions": []
+}
