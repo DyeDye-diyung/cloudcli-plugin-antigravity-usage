@@ -57,12 +57,29 @@ export function parseRemainingFraction(value: unknown): number | null {
   return null;
 }
 
-function parseResetTime(value: unknown): string | null {
-  const raw = readOptionalString(value);
-  if (!raw) return null;
+type ParsedResetTime =
+  | { resetTime: string; kind: 'valid' }
+  | { resetTime: null; kind: 'omitted' | 'epoch0' | 'invalid' };
+
+function parseResetTime(value: unknown): ParsedResetTime {
+  if (value === undefined || value === null) {
+    return { resetTime: null, kind: 'omitted' };
+  }
+  if (typeof value !== 'string') {
+    return { resetTime: null, kind: 'invalid' };
+  }
+  const raw = value.trim();
+  if (!raw) {
+    return { resetTime: null, kind: 'omitted' };
+  }
   const parsed = Date.parse(raw);
-  if (!Number.isFinite(parsed)) return null;
-  return raw;
+  if (!Number.isFinite(parsed)) {
+    return { resetTime: null, kind: 'invalid' };
+  }
+  if (parsed <= 0) {
+    return { resetTime: null, kind: 'epoch0' };
+  }
+  return { resetTime: raw, kind: 'valid' };
 }
 
 function readResetExpiryTime(text: string | undefined): string | undefined {
@@ -185,8 +202,16 @@ function normalizeBucket(bucketValue: unknown, groupIndex: number, bucketIndex: 
   const remainingFraction = parseRemainingFraction(bucket.remaining_fraction);
   if (remainingFraction === null) missingFields.push('remaining_fraction');
 
-  const resetTime = parseResetTime(bucket.reset_time);
-  if (resetTime === null) missingFields.push('reset_time');
+  const parsedReset = parseResetTime(bucket.reset_time);
+  // agy 1.5.27+ omits `reset_time` (and <=1.5.26 sent `1970-01-01T00:00:00Z`)
+  // when a bucket is at 100% with no active rolling reset window. Treat that
+  // untouched full-bucket state as normal rather than a missing-field error.
+  const isUntimedFullBucket =
+    remainingFraction === 1 && (parsedReset.kind === 'omitted' || parsedReset.kind === 'epoch0');
+  const resetTime = parsedReset.kind === 'valid' ? parsedReset.resetTime : null;
+  if (parsedReset.kind !== 'valid' && !isUntimedFullBucket) {
+    missingFields.push('reset_time');
+  }
 
   const description = readOptionalString(bucket.description);
   const modelScope = readOptionalString(bucket.model_scope ?? bucket.modelScope);

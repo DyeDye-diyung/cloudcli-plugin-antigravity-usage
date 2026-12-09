@@ -1,7 +1,7 @@
 {
   "name": "antigravity-usage",
   "displayName": "Antigravity Usage",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Live Antigravity model-group quota limits and local session token activity.",
   "author": "DyeDye-diyung",
   "icon": "icon.svg",

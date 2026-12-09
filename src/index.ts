@@ -83,6 +83,7 @@ type LocaleCopy = {
   missingFractionHint: string;
   resetSoon: string;
   resetUnknown: string;
+  fullUntimed: string;
   resetDaysHours: (days: number, hours: number) => string;
   resetHoursMinutes: (hours: number, minutes: number) => string;
   resetMinutes: (minutes: number) => string;
@@ -206,6 +207,7 @@ export function getLocaleCopy(locale?: string): LocaleCopy {
       missingFractionHint: '响应缺少剩余额度字段',
       resetSoon: '即将重置',
       resetUnknown: '重置时间缺失',
+      fullUntimed: '满额（未开始计时）',
       resetDaysHours: (days, hours) => `${days} 天 ${hours} 小时后重置`,
       resetHoursMinutes: (hours, minutes) => `${hours} 小时 ${minutes} 分钟后重置`,
       resetMinutes: (minutes) => `${minutes} 分钟后重置`,
@@ -298,6 +300,7 @@ export function getLocaleCopy(locale?: string): LocaleCopy {
     missingFractionHint: 'Remaining quota field missing in response',
     resetSoon: 'Resetting soon',
     resetUnknown: 'Reset time missing',
+    fullUntimed: 'Full (timer not started)',
     resetDaysHours: (days, hours) => `Resets in ${days}d ${hours}h`,
     resetHoursMinutes: (hours, minutes) => `Resets in ${hours}h ${minutes}m`,
     resetMinutes: (minutes) => `Resets in ${minutes}m`,
@@ -451,18 +454,28 @@ export function formatResetCountdown(
   resetTime: string | null,
   copy: LocaleCopy,
   nowMs: number = Date.now(),
-): { label: string; isMissing: boolean; title: string } {
+  options?: { remainingFraction?: number | null; isResetTimeMissing?: boolean },
+): { label: string; isMissing: boolean; isUntimed: boolean; title: string } {
+  const allowUntimedFull = options?.remainingFraction === 1 && !options?.isResetTimeMissing;
   if (!resetTime) {
-    return { label: copy.resetUnknown, isMissing: true, title: '' };
+    if (allowUntimedFull) {
+      return { label: copy.fullUntimed, isMissing: false, isUntimed: true, title: '' };
+    }
+    return { label: copy.resetUnknown, isMissing: true, isUntimed: false, title: '' };
   }
   const targetMs = Date.parse(resetTime);
   if (!Number.isFinite(targetMs)) {
-    return { label: copy.resetUnknown, isMissing: true, title: '' };
+    return { label: copy.resetUnknown, isMissing: true, isUntimed: false, title: '' };
+  }
+  if (targetMs <= 0) {
+    if (allowUntimedFull) {
+      return { label: copy.fullUntimed, isMissing: false, isUntimed: true, title: '' };
+    }
+    return { label: copy.resetUnknown, isMissing: true, isUntimed: false, title: '' };
   }
   const remainingMs = targetMs - nowMs;
   if (remainingMs <= 0) {
-    const title = targetMs > 0 ? new Date(targetMs).toLocaleString() : resetTime;
-    return { label: copy.resetSoon, isMissing: false, title };
+    return { label: copy.resetSoon, isMissing: false, isUntimed: false, title: new Date(targetMs).toLocaleString() };
   }
   const totalMinutes = Math.floor(remainingMs / 60_000);
   const days = Math.floor(totalMinutes / 1_440);
@@ -470,12 +483,12 @@ export function formatResetCountdown(
   const minutes = totalMinutes % 60;
   const title = new Date(targetMs).toLocaleString();
   if (days > 0) {
-    return { label: copy.resetDaysHours(days, hours), isMissing: false, title };
+    return { label: copy.resetDaysHours(days, hours), isMissing: false, isUntimed: false, title };
   }
   if (hours > 0) {
-    return { label: copy.resetHoursMinutes(hours, minutes), isMissing: false, title };
+    return { label: copy.resetHoursMinutes(hours, minutes), isMissing: false, isUntimed: false, title };
   }
-  return { label: copy.resetMinutes(Math.max(1, minutes)), isMissing: false, title };
+  return { label: copy.resetMinutes(Math.max(1, minutes)), isMissing: false, isUntimed: false, title };
 }
 
 export function getBucketTone(
@@ -562,7 +575,10 @@ function renderBucketCard(
       ? ICON_CALENDAR
       : ICON_GAUGE;
   const label = resolveBucketLabel(bucket, copy, hasScopedWeekly);
-  const countdown = formatResetCountdown(bucket.resetTime, copy, nowMs);
+  const countdown = formatResetCountdown(bucket.resetTime, copy, nowMs, {
+    remainingFraction: bucket.remainingFraction,
+    isResetTimeMissing: bucket.missingFields.includes('reset_time'),
+  });
   const description =
     bucket.description ??
     bucket.name ??
@@ -578,7 +594,11 @@ function renderBucketCard(
       ? `<div class="ag-track" style="background:${tone.track}"><div class="ag-fill" style="width:${bucket.remainingPercent}%;background:${tone.bar}"></div></div>`
       : `<div class="ag-track ag-track-missing" aria-label="${escapeHtml(copy.dataMissing)}"></div>`;
 
-  const resetClass = countdown.isMissing ? 'ag-reset ag-reset-missing' : 'ag-reset';
+  const resetClass = countdown.isMissing
+    ? 'ag-reset ag-reset-missing'
+    : countdown.isUntimed
+      ? 'ag-reset ag-reset-untimed'
+      : 'ag-reset';
   const resetTitleAttr = countdown.title ? ` title="${escapeHtml(countdown.title)}"` : '';
 
   return `
@@ -609,7 +629,12 @@ function renderGroupCard(
   const hasScopedWeekly = sortedBuckets.some((bucket) => isWeeklyBucket(bucket) && Boolean(bucket.modelScope));
   const hasMissing =
     group.missingFields.length > 0 ||
-    sortedBuckets.some((bucket) => bucket.remainingFraction === null || bucket.resetTime === null);
+    sortedBuckets.some(
+      (bucket) =>
+        bucket.remainingFraction === null ||
+        bucket.missingFields.length > 0 ||
+        (bucket.resetTime === null && bucket.remainingFraction < 1),
+    );
   const hasDepleted = sortedBuckets.some((bucket) => bucket.remainingFraction === 0);
 
   let badgeHtml = `<span class="ag-pill ag-pill-neutral">${escapeHtml(copy.groupWindowsCount(sortedBuckets.length))}</span>`;
@@ -968,6 +993,7 @@ function buildStylesheet(p: ThemePalette): string {
     .ag-bucket-desc{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .ag-reset{flex-shrink:0;font-weight:550;color:${p.text};opacity:.88}
     .ag-reset-missing{color:${p.amber};opacity:1}
+    .ag-reset-untimed{color:${p.muted};font-weight:500;opacity:1}
 
     .ag-loading-card,.ag-error-card,.ag-empty-card{border-radius:16px;border:1px solid ${p.border};background:${p.card};padding:18px}
     .ag-loading-card{display:flex;align-items:center;gap:12px}

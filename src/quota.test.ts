@@ -75,7 +75,75 @@ test('normalizeQuotaPayload parses normal Gemini and Claude/GPT model groups and
   assert.equal(result.quota.groups[0]?.buckets[1]?.remainingPercent, 98);
   assert.deepEqual(result.quota.groups[0]?.buckets[1]?.missingFields, []);
   assert.equal(result.quota.groups[1]?.name, 'Claude and GPT models');
+  // Epoch-0 placeholder on an untouched 100% bucket normalizes to null without missing_fields.
+  assert.equal(result.quota.groups[1]?.buckets[0]?.resetTime, null);
+  assert.deepEqual(result.quota.groups[1]?.buckets[0]?.missingFields, []);
   assert.equal(result.quota.updatedAt, '2026-12-08T12:00:00.000Z');
+});
+
+test('normalizeQuotaPayload treats omitted or epoch-0 reset_time on 100% buckets as untimed, not missing', () => {
+  const result = normalizeQuotaPayload(
+    {
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Claude and GPT models',
+              buckets: [
+                {
+                  id: '3p-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 1,
+                },
+                {
+                  id: '3p-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 1,
+                  reset_time: '1970-01-01T00:00:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Consumed Missing Reset Group',
+              buckets: [
+                {
+                  id: 'consumed-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.95,
+                },
+                {
+                  id: 'full-malformed',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 1,
+                  reset_time: 'not-a-date',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+    NOW,
+  );
+
+  assert.equal(result.ok, true);
+  const fullGroup = result.quota.groups[0];
+  assert.equal(fullGroup?.buckets[0]?.remainingFraction, 1);
+  assert.equal(fullGroup?.buckets[0]?.resetTime, null);
+  assert.deepEqual(fullGroup?.buckets[0]?.missingFields, []);
+  assert.equal(fullGroup?.buckets[1]?.remainingFraction, 1);
+  assert.equal(fullGroup?.buckets[1]?.resetTime, null);
+  assert.deepEqual(fullGroup?.buckets[1]?.missingFields, []);
+
+  const warnGroup = result.quota.groups[1];
+  assert.ok(warnGroup?.buckets[0]?.missingFields.includes('reset_time'));
+  assert.ok(warnGroup?.buckets[1]?.missingFields.includes('reset_time'));
 });
 
 test('normalizeQuotaPayload preserves genuine 0% without marking remaining_fraction missing', () => {

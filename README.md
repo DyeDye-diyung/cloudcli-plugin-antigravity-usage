@@ -5,7 +5,7 @@
 ## Features
 
 - **Model-Group Quota Cards**: Dynamically renders every model group returned by Antigravity CLI (including `Gemini Models` and `Claude and GPT models`), displaying each group's model scope, collapsible cards, 5-hour rolling window, weekly quota, remaining percentage, progress bar, and live reset countdown.
-- **Explicit Missing / Error States**: Strictly distinguishes genuine `0%` remaining quota from missing fields (`数据缺失` / `Unavailable`) and query failures (`CLI_NOT_FOUND`, `NOT_LOGGED_IN`, `TIMEOUT`, `EMPTY_QUOTA`, `INVALID_RESPONSE`). Failed refreshes preserve and flag the last valid snapshot rather than zeroing out meters.
+- **Explicit Missing / Error States**: Strictly distinguishes genuine `0%` remaining quota, untouched `100%` buckets whose rolling timer has not started (`agy 1.5.27+` omitted `reset_time` or `<= 1.5.26` epoch-0 placeholder), genuine missing fields (`数据缺失` / `Unavailable`), and query failures (`CLI_NOT_FOUND`, `NOT_LOGGED_IN`, `TIMEOUT`, `EMPTY_QUOTA`, `INVALID_RESPONSE`). Failed refreshes preserve and flag the last valid snapshot rather than zeroing out meters.
 - **Recent Session Token Activity Chart**: Summarizes local Antigravity brain transcripts (`transcript.jsonl`, with `token_usage.json` fallback) into a zero-filled 7 / 14 / 30-day daily token bar chart with KPI cards (range total, local lifetime total, peak day, and current streak) and per-day input / cache-read / output breakdown.
 - **Theme, Locale & Responsive Layout**: Adapts automatically to CloudCLI's light and dark themes, Chinese (`zh`) and English (`en`) locales, and narrow/mobile screens.
 - **Strict Read-Only & Security Boundary**:
@@ -31,7 +31,7 @@ Accordingly, this plugin ships:
 
 - CloudCLI Antigravity fork v2.29.1 (or compatible CloudCLI plugin host supporting `type: "module"`, `slot: "tab"`, and `server`).
 - Node.js 20+ (verified on Node.js v22.23.4).
-- Official Antigravity CLI (`agy`) installed and signed in on the host (verified on `agy 1.5.26`).
+- Official Antigravity CLI (`agy`) installed and signed in on the host (verified on `agy 1.5.26` and `1.5.27`).
 
 ## Installation (CloudCLI Antigravity Fork)
 

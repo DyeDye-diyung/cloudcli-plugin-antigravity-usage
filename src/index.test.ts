@@ -190,11 +190,84 @@ test('renderPluginView renders 30-day session token activity KPIs and bars witho
   assert.match(html, /data-day-date="2026-12-08"/);
 });
 
-test('formatResetCountdown handles future times, past/epoch-0 times, and missing reset times', () => {
+test('renderPluginView displays full 100% untimed buckets cleanly without partial-data warning', () => {
+  const html = renderPluginView(
+    baseState({
+      quota: {
+        updatedAt: '2026-12-09T19:35:00.000Z',
+        partitioning: 'model-family',
+        groups: [
+          {
+            name: 'Claude and GPT models',
+            description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+            missingFields: [],
+            buckets: [
+              {
+                id: '3p-5h',
+                name: 'Five Hour Limit Remaining',
+                window: '5h',
+                remainingFraction: 1,
+                remainingPercent: 100,
+                resetTime: null,
+                missingFields: [],
+              },
+              {
+                id: '3p-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remainingFraction: 1,
+                remainingPercent: 100,
+                resetTime: null,
+                missingFields: [],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    baseContext({ theme: 'dark', locale: 'zh-CN' }),
+    NOW,
+  );
+
+  assert.match(html, /Claude and GPT models/);
+  assert.match(html, /剩余 100%/);
+  assert.match(html, /满额（未开始计时）/);
+  assert.match(html, /ag-reset-untimed/);
+  assert.equal(/字段不完整/.test(html), false);
+  assert.equal(/重置时间缺失/.test(html), false);
+});
+
+test('formatResetCountdown handles future times, past times, untimed 100% buckets, and missing reset times', () => {
   const zh = getLocaleCopy('zh-CN');
+  const en = getLocaleCopy('en-US');
+
   assert.equal(formatResetCountdown('2026-12-08T16:42:00Z', zh, NOW).label, '4 小时 42 分钟后重置');
   assert.equal(formatResetCountdown('2026-12-14T12:15:25Z', zh, NOW).label, '6 天 0 小时后重置');
-  assert.equal(formatResetCountdown('1970-01-01T00:00:00Z', zh, NOW).label, '即将重置');
+  assert.equal(formatResetCountdown('2026-12-08T11:55:00Z', zh, NOW).label, '即将重置');
+
+  // Untouched 100% bucket with omitted or epoch-0 reset time.
+  const untimedNull = formatResetCountdown(null, zh, NOW, { remainingFraction: 1 });
+  assert.equal(untimedNull.isMissing, false);
+  assert.equal(untimedNull.isUntimed, true);
+  assert.equal(untimedNull.label, '满额（未开始计时）');
+
+  const untimedEpoch = formatResetCountdown('1970-01-01T00:00:00Z', en, NOW, { remainingFraction: 1 });
+  assert.equal(untimedEpoch.isMissing, false);
+  assert.equal(untimedEpoch.isUntimed, true);
+  assert.equal(untimedEpoch.label, 'Full (timer not started)');
+
+  // Consumed bucket or explicitly malformed reset time stays missing.
+  const missingConsumed = formatResetCountdown(null, zh, NOW, { remainingFraction: 0.95 });
+  assert.equal(missingConsumed.isMissing, true);
+  assert.equal(missingConsumed.label, '重置时间缺失');
+
+  const missingMalformed = formatResetCountdown(null, zh, NOW, {
+    remainingFraction: 1,
+    isResetTimeMissing: true,
+  });
+  assert.equal(missingMalformed.isMissing, true);
+  assert.equal(missingMalformed.label, '重置时间缺失');
+
   assert.equal(formatResetCountdown(null, zh, NOW).isMissing, true);
   assert.equal(formatResetCountdown(null, zh, NOW).label, '重置时间缺失');
 });
