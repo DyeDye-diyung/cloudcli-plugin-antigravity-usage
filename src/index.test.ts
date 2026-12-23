@@ -11,6 +11,7 @@ import {
   type PluginViewState,
 } from './index.js';
 import type { PluginContext } from './types.js';
+import { normalizeQuotaPayload } from './quota.js';
 
 const NOW = Date.parse('2026-12-08T12:00:00Z');
 
@@ -235,6 +236,70 @@ test('renderPluginView displays full 100% untimed buckets cleanly without partia
   assert.match(html, /ag-reset-untimed/);
   assert.equal(/字段不完整/.test(html), false);
   assert.equal(/重置时间缺失/.test(html), false);
+});
+
+test('Claude/GPT weekly exhaustion keeps the weekly countdown and marks the disabled 5-hour window inactive', () => {
+  const fiveHour = { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', disabled: true };
+  const weekly = {
+    id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly',
+    remaining_fraction: 0, reset_time: '2026-12-14T12:15:25Z',
+  };
+  for (const bucket of [
+    { ...fiveHour, remaining_fraction: 1 },
+    { ...fiveHour, remaining_fraction: 0 },
+    fiveHour,
+    { ...fiveHour, remaining_fraction: 0, reset_time: '2026-12-08T16:42:00Z' },
+    { ...fiveHour, disabled: false, remaining_fraction: 0, reset_time: '2026-12-08T16:42:00Z' },
+  ]) {
+    const result = normalizeQuotaPayload({
+      command: { data: { groups: [{ name: 'Claude and GPT models', buckets: [weekly, bucket] }] } },
+    }, NOW);
+    assert.equal(result.ok, true);
+    const html = renderPluginView(baseState({ quota: result.quota }), baseContext(), NOW);
+    assert.match(html, /额度已耗尽/);
+    assert.match(html, /6 天 0 小时后重置/);
+    assert.equal(html.includes('暂不适用'), bucket.disabled);
+    assert.equal(html.includes('4 小时 42 分钟后重置'), 'reset_time' in bucket);
+    assert.doesNotMatch(html, /字段不完整|重置时间缺失|剩余 100%/);
+  }
+});
+
+test('reset credit display distinguishes a missing count, zero, and available credits', () => {
+  const groups = [{ name: 'Gemini Models', buckets: [] }];
+  const cases = [
+    { data: { groups }, label: 'Antigravity CLI 未返回重置卡数量' },
+    { data: { groups, banked_resets: [] }, label: '0 张可用' },
+    { data: { groups, banked_resets: [null] }, label: 'Antigravity CLI 未返回重置卡数量' },
+    { data: { groups, banked_resets: [{}] }, label: 'Antigravity CLI 未返回重置卡数量' },
+    {
+      data: { groups, banked_resets: [{ reset_id: 'claimed', is_claimed: true }, null] },
+      label: 'Antigravity CLI 未返回重置卡数量',
+    },
+    { data: { groups }, response: '0 banked Gemini Models available (no expiration)', label: '0 张可用' },
+    { data: { groups }, response: '2 banked Gemini Models available (expires Dec 7, 2026)', label: '0 张可用' },
+    { data: { groups }, response: '2 banked Gemini Models available (expires Dec 8, 2026)', label: '2 张可用' },
+    {
+      data: {
+        groups: [{ ...groups[0], banked_resets: [{ reset_id: 'same' }] }],
+        banked_resets: [{ reset_id: 'same', provider: 'Gemini Models' }],
+      },
+      label: '1 张可用',
+    },
+    {
+      data: { groups, banked_resets: [
+        { reset_id: 'claimed', is_claimed: true },
+        { reset_id: 'expired', expires_at: '2026-12-07T12:00:00Z' },
+        { reset_id: 'available', provider: 'Gemini Models', expires_at: '2026-12-09T12:00:00Z' },
+      ] },
+      label: '1 张可用',
+    },
+  ];
+  for (const { data, response, label } of cases) {
+    const result = normalizeQuotaPayload({ command: { data }, response }, NOW);
+    assert.equal(result.ok, true);
+    const html = renderPluginView(baseState({ quota: result.quota }), baseContext(), NOW);
+    assert.ok(html.includes(label), label);
+  }
 });
 
 test('formatResetCountdown handles future times, past times, untimed 100% buckets, and missing reset times', () => {

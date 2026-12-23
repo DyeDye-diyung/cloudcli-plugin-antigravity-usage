@@ -84,12 +84,14 @@ type LocaleCopy = {
   resetSoon: string;
   resetUnknown: string;
   fullUntimed: string;
+  windowDisabled: string;
   resetDaysHours: (days: number, hours: number) => string;
   resetHoursMinutes: (hours: number, minutes: number) => string;
   resetMinutes: (minutes: number) => string;
   resetCardTitle: string;
   resetCardHintReadOnly: string;
   resetCardAvailable: (count: number) => string;
+  resetCardUnavailable: string;
   resetCardExpires: (date: string) => string;
   activitySectionTitle: string;
   activityLoading: string;
@@ -208,12 +210,14 @@ export function getLocaleCopy(locale?: string): LocaleCopy {
       resetSoon: '即将重置',
       resetUnknown: '重置时间缺失',
       fullUntimed: '满额（未开始计时）',
+      windowDisabled: '暂不适用',
       resetDaysHours: (days, hours) => `${days} 天 ${hours} 小时后重置`,
       resetHoursMinutes: (hours, minutes) => `${hours} 小时 ${minutes} 分钟后重置`,
       resetMinutes: (minutes) => `${minutes} 分钟后重置`,
       resetCardTitle: '用量重置卡（只读）',
       resetCardHintReadOnly: '仅展示账号剩余重置卡信息，本插件不会调用重置接口或消耗重置卡',
       resetCardAvailable: (count) => `${count} 张可用`,
+      resetCardUnavailable: 'Antigravity CLI 未返回重置卡数量',
       resetCardExpires: (date) => `有效期至 ${date}`,
       activitySectionTitle: '近期会话 Token 统计',
       activityLoading: '正在读取本地 Antigravity 会话日志…',
@@ -301,12 +305,14 @@ export function getLocaleCopy(locale?: string): LocaleCopy {
     resetSoon: 'Resetting soon',
     resetUnknown: 'Reset time missing',
     fullUntimed: 'Full (timer not started)',
+    windowDisabled: 'Currently inactive',
     resetDaysHours: (days, hours) => `Resets in ${days}d ${hours}h`,
     resetHoursMinutes: (hours, minutes) => `Resets in ${hours}h ${minutes}m`,
     resetMinutes: (minutes) => `Resets in ${minutes}m`,
     resetCardTitle: 'Banked Reset Credits (Read-Only)',
     resetCardHintReadOnly: 'Displayed read-only. This plugin never spends or triggers quota resets.',
     resetCardAvailable: (count) => `${count} available`,
+    resetCardUnavailable: 'Antigravity CLI did not report a reset credit count',
     resetCardExpires: (date) => `Expires ${date}`,
     activitySectionTitle: 'Recent Session Token Activity',
     activityLoading: 'Reading local Antigravity session transcripts…',
@@ -585,12 +591,16 @@ function renderBucketCard(
     (bucket.remainingFraction === null ? copy.missingFractionHint : '');
 
   const rightMetric =
-    bucket.remainingPercent !== null
+    bucket.disabled
+      ? `<span class="ag-pill ag-pill-neutral">${escapeHtml(copy.windowDisabled)}</span>`
+      : bucket.remainingPercent !== null
       ? `<span class="ag-percent" style="color:${tone.text}">${escapeHtml(copy.remainingPercent(bucket.remainingPercent))}</span>`
       : `<span class="ag-missing-pill">${escapeHtml(copy.dataMissing)}</span>`;
 
   const progressBar =
-    bucket.remainingPercent !== null
+    bucket.disabled
+      ? ''
+      : bucket.remainingPercent !== null
       ? `<div class="ag-track" style="background:${tone.track}"><div class="ag-fill" style="width:${bucket.remainingPercent}%;background:${tone.bar}"></div></div>`
       : `<div class="ag-track ag-track-missing" aria-label="${escapeHtml(copy.dataMissing)}"></div>`;
 
@@ -600,6 +610,9 @@ function renderBucketCard(
       ? 'ag-reset ag-reset-untimed'
       : 'ag-reset';
   const resetTitleAttr = countdown.title ? ` title="${escapeHtml(countdown.title)}"` : '';
+  const resetLabel = bucket.disabled && (countdown.isMissing || countdown.isUntimed)
+    ? ''
+    : `<span class="${resetClass}"${resetTitleAttr}>${escapeHtml(countdown.label)}</span>`;
 
   return `
     <div class="ag-bucket" data-bucket-id="${escapeHtml(bucket.id)}">
@@ -613,7 +626,7 @@ function renderBucketCard(
       ${progressBar}
       <div class="ag-bucket-bottom">
         <span class="ag-bucket-desc" title="${escapeHtml(description)}">${escapeHtml(description)}</span>
-        <span class="${resetClass}"${resetTitleAttr}>${escapeHtml(countdown.label)}</span>
+        ${resetLabel}
       </div>
     </div>`;
 }
@@ -631,11 +644,13 @@ function renderGroupCard(
     group.missingFields.length > 0 ||
     sortedBuckets.some(
       (bucket) =>
-        bucket.remainingFraction === null ||
         bucket.missingFields.length > 0 ||
-        (bucket.resetTime === null && bucket.remainingFraction < 1),
+        (!bucket.disabled && (
+          bucket.remainingFraction === null ||
+          (bucket.resetTime === null && bucket.remainingFraction < 1)
+        )),
     );
-  const hasDepleted = sortedBuckets.some((bucket) => bucket.remainingFraction === 0);
+  const hasDepleted = sortedBuckets.some((bucket) => !bucket.disabled && bucket.remainingFraction === 0);
 
   let badgeHtml = `<span class="ag-pill ag-pill-neutral">${escapeHtml(copy.groupWindowsCount(sortedBuckets.length))}</span>`;
   if (hasMissing) {
@@ -676,27 +691,27 @@ function renderGroupCard(
     </section>`;
 }
 
-function renderResetCredits(credits: ResetCredit[], copy: LocaleCopy): string {
-  const availableCredits = credits.filter((credit) => credit.available);
-  if (availableCredits.length === 0) return '';
-
-  const grouped = new Map<string, { count: number; earliestExpire?: string }>();
-  for (const credit of availableCredits) {
+function renderResetCredits(credits: ResetCredit[] | undefined, copy: LocaleCopy, nowMs: number): string {
+  const grouped = new Map<string, { count: number; expiresAt?: number; expiryLabel?: string }>();
+  for (const credit of credits ?? []) {
+    if (!credit.available) continue;
+    const expiry = credit.expireTime ? new Date(credit.expireTime) : undefined;
+    // The printed CLI table can supply an expiry date without a time of day.
+    const expiresAt = expiry ? expiry.getTime() + (credit.expiryDateOnly ? 86_400_000 : 0) : undefined;
+    if (expiresAt !== undefined && expiresAt <= nowMs) continue;
     const existing = grouped.get(credit.resetType) ?? { count: 0 };
     existing.count += credit.remaining ?? 1;
-    if (
-      credit.expireTime &&
-      (!existing.earliestExpire || Date.parse(credit.expireTime) < Date.parse(existing.earliestExpire))
-    ) {
-      existing.earliestExpire = credit.expireTime;
+    if (expiry && expiresAt !== undefined && (existing.expiresAt === undefined || expiresAt < existing.expiresAt)) {
+      existing.expiresAt = expiresAt;
+      existing.expiryLabel = expiry.toLocaleDateString(undefined, credit.expiryDateOnly ? { timeZone: 'UTC' } : undefined);
     }
     grouped.set(credit.resetType, existing);
   }
 
   const rows = [...grouped.entries()]
     .map(([scope, info]) => {
-      const expireStr = info.earliestExpire
-        ? ` · ${copy.resetCardExpires(new Date(info.earliestExpire).toLocaleDateString())}`
+      const expireStr = info.expiryLabel
+        ? ` · ${copy.resetCardExpires(info.expiryLabel)}`
         : '';
       return `
         <div class="ag-credit-row">
@@ -715,7 +730,9 @@ function renderResetCredits(credits: ResetCredit[], copy: LocaleCopy): string {
           <div class="ag-credits-sub">${escapeHtml(copy.resetCardHintReadOnly)}</div>
         </div>
       </div>
-      <div class="ag-credits-list">${rows}</div>
+      <div class="ag-credits-list">${rows || `<div class="ag-credit-meta">${escapeHtml(
+        credits === undefined ? copy.resetCardUnavailable : copy.resetCardAvailable(0),
+      )}</div>`}</div>
     </section>`;
 }
 
@@ -778,9 +795,7 @@ export function renderQuotaSection(
     .map((group) => renderGroupCard(group, state.collapsedGroups.has(group.name), palette, copy, nowMs))
     .join('');
 
-  const creditsHtml = state.quota.resetCredits?.credits
-    ? renderResetCredits(state.quota.resetCredits.credits, copy)
-    : '';
+  const creditsHtml = renderResetCredits(state.quota.resetCredits?.credits, copy, nowMs);
 
   return `
     <div class="ag-section-head">

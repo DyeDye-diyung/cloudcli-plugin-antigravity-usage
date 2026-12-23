@@ -1,6 +1,6 @@
 {
   "name": "cloudcli-plugin-antigravity-usage",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "CloudCLI tab plugin for live Antigravity quota limits and recent session token activity.",

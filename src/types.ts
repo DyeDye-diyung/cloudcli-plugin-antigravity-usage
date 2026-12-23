@@ -19,6 +19,8 @@ export type QuotaBucket = {
   description?: string;
   window: string | null;
   modelScope?: string;
+  /** The upstream usage response says this limit does not currently apply. */
+  disabled?: true;
   /** Remaining fraction in [0, 1], or null when missing/invalid in the upstream payload. */
   remainingFraction: number | null;
   /** Rounded percentage in [0, 100], or null when remainingFraction is missing. */
@@ -42,6 +44,7 @@ export type ResetCredit = {
   available: boolean;
   remaining?: number;
   expireTime?: string;
+  expiryDateOnly?: boolean;
 };
 
 export type AntigravityQuotaData = {

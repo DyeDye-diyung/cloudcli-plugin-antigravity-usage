@@ -82,11 +82,11 @@ function parseResetTime(value: unknown): ParsedResetTime {
   return { resetTime: raw, kind: 'valid' };
 }
 
-function readResetExpiryTime(text: string | undefined): string | undefined {
+function readResetExpiryTime(text: string | undefined, dateOnly = false): string | undefined {
   if (!text) return undefined;
   const normalized = text.trim().replace(/^expires?\s+/i, '');
   if (!normalized || /^no expiration$/i.test(normalized)) return undefined;
-  const parsed = Date.parse(normalized);
+  const parsed = Date.parse(dateOnly ? `${normalized} UTC` : normalized);
   return Number.isNaN(parsed) ? undefined : new Date(parsed).toISOString();
 }
 
@@ -98,45 +98,52 @@ function normalizeBankedResetEntry(
 ): ResetCredit | null {
   const record = readRecord(entry);
   if (!record) return null;
+  const id = readOptionalString(record.reset_id);
   const scope =
     readOptionalString(record.provider) ??
     readOptionalString(record.group) ??
-    readOptionalString(record.kind) ??
-    fallbackScope;
-  const expireTime = readResetExpiryTime(
-    readOptionalString(record.expires_at) ?? readOptionalString(record.expire_time),
-  );
+    readOptionalString(record.kind);
+  const expiry = readOptionalString(record.expires_at) ?? readOptionalString(record.expire_time);
+  if (!id && !scope && !expiry && typeof record.is_claimed !== 'boolean') return null;
+  const resetType = scope ?? fallbackScope ?? 'all';
+  const expireTime = readResetExpiryTime(expiry);
   const expired = expireTime ? Date.parse(expireTime) <= nowMs : false;
   return {
-    id: readOptionalString(record.reset_id) ?? `banked-${scope ?? 'unknown'}-${index}`,
-    resetType: scope ?? 'all',
+    id: id ?? `banked-${resetType}-${index}`,
+    resetType,
     available: record.is_claimed !== true && !expired,
     ...(expireTime ? { expireTime } : {}),
   };
 }
 
-function extractBankedResetsFromPayload(raw: JsonRecord, nowMs: number): ResetCredit[] {
+function extractBankedResetsFromPayload(data: JsonRecord, nowMs: number): ResetCredit[] | undefined {
   const credits: ResetCredit[] = [];
-  const command = readRecord(raw.command);
-  const data = readRecord(command?.data);
-  const topLevel = Array.isArray(data?.banked_resets) ? data.banked_resets : [];
-  topLevel.forEach((entry) => {
-    const credit = normalizeBankedResetEntry(entry, credits.length, undefined, nowMs);
-    if (credit) credits.push(credit);
-  });
-
-  const groupsRaw = Array.isArray(data?.groups) ? data.groups : [];
-  for (const groupValue of groupsRaw) {
-    const group = readRecord(groupValue);
-    if (!group) continue;
-    const groupName = readOptionalString(group.name);
-    const groupResets = Array.isArray(group.banked_resets) ? group.banked_resets : [];
-    for (const entry of groupResets) {
-      const credit = normalizeBankedResetEntry(entry, credits.length, groupName, nowMs);
-      if (credit) credits.push(credit);
+  const seenIds = new Set<string>();
+  const groups = Array.isArray(data.groups) ? data.groups : [];
+  let hasExplicitEmptyList = false;
+  let hasUnreadableEntries = false;
+  for (const container of [data, ...groups.map(readRecord)]) {
+    if (!container || !('banked_resets' in container)) continue;
+    const resets = container.banked_resets;
+    if (!Array.isArray(resets)) {
+      hasUnreadableEntries = true;
+      continue;
+    }
+    hasExplicitEmptyList ||= resets.length === 0;
+    const scope = container === data ? undefined : readOptionalString(container.name);
+    for (const entry of resets) {
+      const credit = normalizeBankedResetEntry(entry, credits.length, scope, nowMs);
+      if (!credit) {
+        hasUnreadableEntries = true;
+        continue;
+      }
+      const id = readOptionalString(readRecord(entry)?.reset_id);
+      if (id && seenIds.has(id)) continue;
+      if (id) seenIds.add(id);
+      credits.push(credit);
     }
   }
-  return credits;
+  return !hasUnreadableEntries && (credits.length > 0 || hasExplicitEmptyList) ? credits : undefined;
 }
 
 function extractBankedResetsFromText(response: string | undefined): ResetCredit[] {
@@ -145,25 +152,21 @@ function extractBankedResetsFromText(response: string | undefined): ResetCredit[
   for (const line of response.split(/\r?\n/)) {
     const match = BANKED_RESET_LINE_PATTERN.exec(line);
     if (!match) continue;
-    const count = Math.max(1, Number.parseInt(match[1], 10) || 1);
+    const count = Number(match[1]);
+    if (!Number.isSafeInteger(count)) continue;
     const scope = match[2].trim();
     if (!scope) continue;
-    const expireTime = readResetExpiryTime(match[3]);
+    const expiryDateOnly = !/\d:\d{2}/.test(match[3]);
+    const expireTime = readResetExpiryTime(match[3], expiryDateOnly);
     credits.push({
       id: `banked-${scope}-${credits.length}`,
       resetType: scope,
-      available: true,
+      available: count > 0,
       remaining: count,
-      ...(expireTime ? { expireTime } : {}),
+      ...(expireTime ? { expireTime, expiryDateOnly } : {}),
     });
   }
   return credits;
-}
-
-function extractBankedResetCredits(raw: JsonRecord, nowMs: number): ResetCredit[] {
-  const fromPayload = extractBankedResetsFromPayload(raw, nowMs);
-  if (fromPayload.length > 0) return fromPayload;
-  return extractBankedResetsFromText(readOptionalString(raw.response));
 }
 
 /**
@@ -199,8 +202,9 @@ function normalizeBucket(bucketValue: unknown, groupIndex: number, bucketIndex: 
   const windowValue = readOptionalString(bucket.window) ?? null;
   if (!windowValue) missingFields.push('window');
 
+  const disabled = bucket.disabled === true;
   const remainingFraction = parseRemainingFraction(bucket.remaining_fraction);
-  if (remainingFraction === null) missingFields.push('remaining_fraction');
+  if (remainingFraction === null && !disabled) missingFields.push('remaining_fraction');
 
   const parsedReset = parseResetTime(bucket.reset_time);
   // agy 1.5.27+ omits `reset_time` (and <=1.5.26 sent `1970-01-01T00:00:00Z`)
@@ -209,7 +213,7 @@ function normalizeBucket(bucketValue: unknown, groupIndex: number, bucketIndex: 
   const isUntimedFullBucket =
     remainingFraction === 1 && (parsedReset.kind === 'omitted' || parsedReset.kind === 'epoch0');
   const resetTime = parsedReset.kind === 'valid' ? parsedReset.resetTime : null;
-  if (parsedReset.kind !== 'valid' && !isUntimedFullBucket) {
+  if (parsedReset.kind !== 'valid' && !isUntimedFullBucket && !disabled) {
     missingFields.push('reset_time');
   }
 
@@ -221,6 +225,7 @@ function normalizeBucket(bucketValue: unknown, groupIndex: number, bucketIndex: 
     name,
     ...(description ? { description } : {}),
     window: windowValue,
+    ...(disabled ? { disabled: true } : {}),
     ...(modelScope ? { modelScope } : {}),
     remainingFraction,
     remainingPercent: remainingFraction === null ? null : Math.round(remainingFraction * 100),
@@ -323,7 +328,11 @@ export function normalizeQuotaPayload(rawValue: unknown, nowMs: number): Normali
   }
 
   const description = readOptionalString(data?.description);
-  const resetCredits = extractBankedResetCredits(raw, nowMs);
+  const structuredCredits = extractBankedResetsFromPayload(data ?? {}, nowMs);
+  const textCredits = structuredCredits?.length
+    ? []
+    : extractBankedResetsFromText(readOptionalString(raw.response));
+  const resetCredits = textCredits.length ? textCredits : structuredCredits;
 
   return {
     ok: true,
@@ -332,7 +341,7 @@ export function normalizeQuotaPayload(rawValue: unknown, nowMs: number): Normali
       groups,
       updatedAt: new Date(nowMs).toISOString(),
       partitioning: 'model-family',
-      ...(resetCredits.length > 0 ? { resetCredits: { credits: resetCredits } } : {}),
+      ...(resetCredits ? { resetCredits: { credits: resetCredits } } : {}),
     },
   };
 }
