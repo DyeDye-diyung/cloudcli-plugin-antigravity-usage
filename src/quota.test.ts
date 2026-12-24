@@ -347,6 +347,99 @@ test('normalizeQuotaPayload keeps missing or invalid numeric fields as null inst
   assert.ok(result.quota.groups[1]?.missingFields.includes('buckets'));
 });
 
+test('normalizeQuotaPayload omits name from missingFields only for disabled buckets with derivable window', () => {
+  const result = normalizeQuotaPayload(
+    {
+      status: 'SUCCESS',
+      command: {
+        data: {
+          groups: [
+            {
+              name: 'Claude and GPT models',
+              buckets: [
+                {
+                  id: '3p-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 0,
+                  reset_time: '2030-01-01T00:00:00Z',
+                },
+                {
+                  id: '3p-5h',
+                  window: '5h',
+                  disabled: true,
+                },
+              ],
+            },
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-5h',
+                  window: '5h',
+                  disabled: true,
+                  reset_time: '2030-01-01T00:00:00Z',
+                },
+                {
+                  id: 'gemini-weekly-enabled-nameless',
+                  window: 'weekly',
+                  remaining_fraction: 0.75,
+                  reset_time: '2030-01-01T00:00:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Dynamic Future Models',
+              buckets: [
+                {
+                  id: 'future-daily',
+                  window: 'daily',
+                  disabled: true,
+                },
+                {
+                  id: 'future-unrecognizable-no-window',
+                  disabled: true,
+                },
+                {
+                  id: 'future-unrecognizable-unknown-window',
+                  window: 'unknown',
+                  disabled: true,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+    NOW,
+  );
+
+  assert.equal(result.ok, true);
+
+  // Claude/GPT disabled 5h bucket without name/description/remaining_fraction/reset_time
+  const claude5h = result.quota.groups[0]?.buckets[1];
+  assert.equal(claude5h?.disabled, true);
+  assert.equal(claude5h?.name, null);
+  assert.equal(claude5h?.remainingFraction, null);
+  assert.equal(claude5h?.resetTime, null);
+  assert.deepEqual(claude5h?.missingFields, []);
+
+  // Gemini disabled 5h keeps valid reset_time and has no missingFields; enabled nameless weekly flags missing name
+  const gemini5h = result.quota.groups[1]?.buckets[0];
+  assert.equal(gemini5h?.disabled, true);
+  assert.equal(gemini5h?.resetTime, '2030-01-01T00:00:00Z');
+  assert.deepEqual(gemini5h?.missingFields, []);
+  const geminiWeeklyEnabled = result.quota.groups[1]?.buckets[1];
+  assert.ok(geminiWeeklyEnabled?.missingFields.includes('name'));
+
+  // Future dynamic derivable window is clean; missing or 'unknown' window without name flags missingFields
+  const futureBuckets = result.quota.groups[2]?.buckets ?? [];
+  assert.deepEqual(futureBuckets[0]?.missingFields, []);
+  assert.ok(futureBuckets[1]?.missingFields.includes('window'));
+  assert.ok(futureBuckets[1]?.missingFields.includes('name'));
+  assert.ok(futureBuckets[2]?.missingFields.includes('name'));
+});
+
 test('normalizeQuotaPayload returns EMPTY_QUOTA when groups are absent or empty', () => {
   const empty = normalizeQuotaPayload({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [] } } }, NOW);
   assert.equal(empty.ok, false);

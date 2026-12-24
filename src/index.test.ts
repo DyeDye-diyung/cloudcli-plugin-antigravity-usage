@@ -167,19 +167,285 @@ test('formatRemainingPercent and formatProgressBarWidth satisfy 4-decimal precis
   assert.equal(formatRemainingPercent(-0.0001), null);
   assert.equal(formatRemainingPercent(1.0001), null);
 
-  // Progress bar width uses actual ratio without integer rounding or scientific notation
+  // Progress bar width uses exact unrounded ratio without fixed-decimal collapse or scientific notation
   assert.equal(formatProgressBarWidth(0), '0%');
+  assert.equal(formatProgressBarWidth(-0), '0%');
   assert.equal(formatProgressBarWidth(1), '100%');
   assert.equal(formatProgressBarWidth(0.5), '50%');
-  assert.equal(formatProgressBarWidth(0.9469022154808044), '94.69022155%');
-  assert.equal(formatProgressBarWidth(0.006505088414996862), '0.65050884%');
+  assert.equal(formatProgressBarWidth(0.14), '14%');
+  assert.equal(formatProgressBarWidth(0.29), '29%');
+  assert.equal(formatProgressBarWidth(0.9469022154808044), '94.69022154808044%');
+  assert.equal(formatProgressBarWidth(0.006505088414996862), '0.6505088414996862%');
   assert.equal(formatProgressBarWidth(0.000001), '0.0001%');
-  assert.equal(/e/i.test(formatProgressBarWidth(1e-9)), false);
-  // Defensive handling for direct callers passing non-finite or negative values
+  assert.equal(formatProgressBarWidth(1e-11), '0.000000001%');
+  assert.equal(formatProgressBarWidth(0.99999999999), '99.999999999%');
+  assert.equal(formatProgressBarWidth(1 - Number.EPSILON / 2), '99.99999999999999%');
+  for (const strictFraction of [Number.MIN_VALUE, 1e-11, 1e-9, 0.00000049, 0.9999995, 0.99999999999, 1 - Number.EPSILON / 2]) {
+    const width = formatProgressBarWidth(strictFraction);
+    assert.equal(width.endsWith('%'), true);
+    assert.equal(/e/i.test(width), false, `width should not use scientific notation: ${width}`);
+    assert.notEqual(width, '0%');
+    assert.notEqual(width, '100%');
+    const numericPct = Number(width.slice(0, -1));
+    assert.ok(numericPct > 0 && numericPct < 100, `expected strict (0, 100) for ${strictFraction}, got ${width}`);
+  }
+  // Defensive handling for direct callers passing non-finite or out-of-range values
   assert.equal(formatProgressBarWidth(Number.NaN), '0%');
   assert.equal(formatProgressBarWidth(Number.POSITIVE_INFINITY), '0%');
   assert.equal(formatProgressBarWidth(Number.NEGATIVE_INFINITY), '0%');
   assert.equal(formatProgressBarWidth(-0.5), '0%');
+  assert.equal(formatProgressBarWidth(1.5), '0%');
+});
+
+test('full pipeline normalizeQuotaPayload -> renderPluginView handles nameless disabled 5h bucket without false group error', () => {
+  const rawPayload = {
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              {
+                id: '3p-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0,
+                reset_time: '2030-01-01T00:00:00Z',
+              },
+              {
+                id: '3p-5h',
+                window: '5h',
+                disabled: true,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+
+  const normalized = normalizeQuotaPayload(rawPayload, NOW);
+  assert.equal(normalized.ok, true);
+  assert.deepEqual(normalized.quota.groups[0]?.buckets[1]?.missingFields, []);
+
+  // Chinese locale
+  const zhHtml = renderPluginView(baseState({ quota: normalized.quota }), baseContext({ locale: 'zh-CN' }), NOW);
+  assert.match(zhHtml, /额度已耗尽/);
+  assert.match(zhHtml, /剩余 0\.0000%/);
+  assert.match(zhHtml, /后重置/);
+  assert.match(zhHtml, /5 小时滑动窗口限额/);
+  assert.match(zhHtml, /暂不适用/);
+  assert.doesNotMatch(zhHtml, /字段不完整|数据缺失|数值无效|重置时间缺失|响应缺少剩余额度字段/);
+  // Nameless disabled bucket with no description/reset_time omits empty footer DOM.
+  const disabledBucketSlice = zhHtml.slice(
+    zhHtml.indexOf('data-bucket-id="3p-5h"'),
+    zhHtml.indexOf('data-bucket-id="3p-weekly"'),
+  );
+  assert.equal(disabledBucketSlice.includes('ag-bucket-bottom'), false);
+  assert.equal(disabledBucketSlice.includes('ag-bucket-desc'), false);
+
+  // English locale
+  const enHtml = renderPluginView(baseState({ quota: normalized.quota }), baseContext({ locale: 'en-US' }), NOW);
+  assert.match(enHtml, /Depleted/);
+  assert.match(enHtml, /0\.0000% left/);
+  assert.match(enHtml, /Resets in/);
+  assert.match(enHtml, /5-Hour Rolling Window/);
+  assert.match(enHtml, /Currently inactive/);
+  assert.doesNotMatch(enHtml, /Partial data|Unavailable|Invalid value|Reset time missing/);
+});
+
+test('full pipeline handles Gemini, dynamic future groups, disabled with countdown, unrecognizable disabled, and mixed anomaly groups', () => {
+  const normalized = normalizeQuotaPayload(
+    {
+      status: 'SUCCESS',
+      command: {
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 0.87654321,
+                  reset_time: '2026-12-14T12:00:00Z',
+                },
+                {
+                  id: 'gemini-5h',
+                  window: '5h',
+                  disabled: true,
+                  reset_time: '2026-12-08T16:42:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Dynamic Future Models',
+              buckets: [
+                {
+                  id: 'future-daily',
+                  window: 'daily',
+                  disabled: true,
+                },
+                {
+                  id: 'future-extreme-tiny',
+                  name: 'Extreme Tiny',
+                  window: 'weekly',
+                  remaining_fraction: 1e-11,
+                  reset_time: '2026-12-14T12:00:00Z',
+                },
+                {
+                  id: 'future-extreme-near-full',
+                  name: 'Extreme Near Full',
+                  window: 'custom',
+                  remaining_fraction: 0.99999999999,
+                  reset_time: '2026-12-14T12:00:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Mixed Anomaly Group',
+              buckets: [
+                {
+                  id: 'mixed-5h-disabled',
+                  window: '5h',
+                  disabled: true,
+                },
+                {
+                  id: 'mixed-weekly-enabled-missing',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  reset_time: '2026-12-14T12:00:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Unrecognizable Disabled Group',
+              buckets: [
+                {
+                  id: 'broken-disabled',
+                  disabled: true,
+                },
+              ],
+            },
+            {
+              name: 'Disabled Ignored Reset Group',
+              buckets: [
+                {
+                  id: 'disabled-bad-reset',
+                  window: '5h',
+                  disabled: true,
+                  reset_time: 'not-a-date',
+                },
+                {
+                  id: 'disabled-epoch0-reset',
+                  window: 'weekly',
+                  disabled: true,
+                  remaining_fraction: 1,
+                  reset_time: '1970-01-01T00:00:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Disabled Missing ID Group',
+              buckets: [
+                {
+                  window: '5h',
+                  disabled: true,
+                },
+              ],
+            },
+            {
+              name: 'Unknown Window Group',
+              buckets: [
+                {
+                  id: 'future-custom-id',
+                  window: 'unknown',
+                  disabled: true,
+                },
+              ],
+            },
+            {
+              name: 'Enabled Nameless Group',
+              buckets: [
+                {
+                  id: 'enabled-nameless-5h',
+                  window: '5h',
+                  remaining_fraction: 0.5,
+                  reset_time: '2026-12-14T12:00:00Z',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+    NOW,
+  );
+  assert.equal(normalized.ok, true);
+
+  const html = renderPluginView(baseState({ quota: normalized.quota }), baseContext({ locale: 'zh-CN' }), NOW);
+
+  const geminiSlice = html.slice(
+    html.indexOf('data-group-name="Gemini Models"'),
+    html.indexOf('data-group-name="Dynamic Future Models"'),
+  );
+  assert.match(geminiSlice, /剩余 87\.6543%/);
+  assert.match(geminiSlice, /暂不适用/);
+  assert.match(geminiSlice, /4 小时 42 分钟后重置/);
+  assert.doesNotMatch(geminiSlice, /字段不完整|数据缺失|重置时间缺失/);
+
+  const dynamicSlice = html.slice(
+    html.indexOf('data-group-name="Dynamic Future Models"'),
+    html.indexOf('data-group-name="Mixed Anomaly Group"'),
+  );
+  assert.match(dynamicSlice, /daily/);
+  assert.match(dynamicSlice, /暂不适用/);
+  assert.match(dynamicSlice, /剩余 &lt;0\.0001%/);
+  assert.match(dynamicSlice, /width:0\.000000001%/);
+  assert.match(dynamicSlice, /剩余 &gt;99\.9999%/);
+  assert.match(dynamicSlice, /width:99\.999999999%/);
+  assert.doesNotMatch(dynamicSlice, /字段不完整|额度已耗尽/);
+
+  const mixedSlice = html.slice(
+    html.indexOf('data-group-name="Mixed Anomaly Group"'),
+    html.indexOf('data-group-name="Unrecognizable Disabled Group"'),
+  );
+  assert.match(mixedSlice, /字段不完整/);
+  assert.match(mixedSlice, /暂不适用/);
+  assert.match(mixedSlice, /数据缺失/);
+
+  const brokenDisabledSlice = html.slice(
+    html.indexOf('data-group-name="Unrecognizable Disabled Group"'),
+    html.indexOf('data-group-name="Disabled Ignored Reset Group"'),
+  );
+  assert.match(brokenDisabledSlice, /字段不完整/);
+
+  const ignoredResetSlice = html.slice(
+    html.indexOf('data-group-name="Disabled Ignored Reset Group"'),
+    html.indexOf('data-group-name="Disabled Missing ID Group"'),
+  );
+  assert.match(ignoredResetSlice, /暂不适用/);
+  assert.doesNotMatch(ignoredResetSlice, /字段不完整|重置时间缺失|满额（未开始计时）/);
+
+  const missingIdSlice = html.slice(
+    html.indexOf('data-group-name="Disabled Missing ID Group"'),
+    html.indexOf('data-group-name="Unknown Window Group"'),
+  );
+  assert.match(missingIdSlice, /字段不完整/);
+
+  const unknownWindowSlice = html.slice(
+    html.indexOf('data-group-name="Unknown Window Group"'),
+    html.indexOf('data-group-name="Enabled Nameless Group"'),
+  );
+  assert.match(unknownWindowSlice, /字段不完整/);
+  // Fallback label should use bucket.id instead of literal 'unknown'.
+  assert.match(unknownWindowSlice, /future-custom-id/);
+
+  const enabledNamelessSlice = html.slice(html.indexOf('data-group-name="Enabled Nameless Group"'));
+  assert.match(enabledNamelessSlice, /字段不完整/);
+  assert.match(enabledNamelessSlice, /剩余 50\.0000%/);
 });
 
 test('renderPluginView handles nameless disabled buckets and direct malformed QuotaBucket inputs consistently', () => {
@@ -317,7 +583,7 @@ test('renderPluginView renders 4-decimal percentages, boundary guards, exact bar
 
   const zhHtml = renderPluginView(baseState({ quota: normalized.quota }), baseContext({ locale: 'zh-CN' }), NOW);
   assert.match(zhHtml, /剩余 94\.6902%/);
-  assert.match(zhHtml, /width:94\.69022155%/);
+  assert.match(zhHtml, /width:94\.69022154808044%/);
   assert.match(zhHtml, /剩余 &lt;0\.0001%/);
   assert.match(zhHtml, /剩余 &gt;99\.9999%/);
   // Tiny positive remaining must NOT trigger the depleted badge on Gemini Models.

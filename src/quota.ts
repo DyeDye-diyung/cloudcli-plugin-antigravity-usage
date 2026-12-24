@@ -208,22 +208,35 @@ export function sanitizeErrorMessage(message: string): string {
   return cleaned.length > 260 ? `${cleaned.slice(0, 257)}...` : cleaned;
 }
 
+/**
+ * Whether `window` is a usable window identifier from which the UI can derive a
+ * display label when an inactive (`disabled`) bucket omits `name`.
+ */
+function isDerivableWindow(windowValue: string | null): boolean {
+  return windowValue !== null && windowValue.toLowerCase() !== 'unknown';
+}
+
 function normalizeBucket(bucketValue: unknown, groupIndex: number, bucketIndex: number): QuotaBucket | null {
   const bucket = readRecord(bucketValue);
   if (!bucket) return null;
 
+  const disabled = bucket.disabled === true;
   const missingFields: string[] = [];
   const rawId = readOptionalString(bucket.id);
   const id = rawId ?? `group-${groupIndex}-bucket-${bucketIndex}`;
   if (!rawId) missingFields.push('id');
 
-  const name = readOptionalString(bucket.name) ?? null;
-  if (!name) missingFields.push('name');
-
   const windowValue = readOptionalString(bucket.window) ?? null;
   if (!windowValue) missingFields.push('window');
 
-  const disabled = bucket.disabled === true;
+  const name = readOptionalString(bucket.name) ?? null;
+  // An inactive (`disabled`) window may omit `name` when its display label can be
+  // derived from a valid `window` identifier; active windows and unrecognizable
+  // windows without `window` still require `name`.
+  if (!name && !(disabled && isDerivableWindow(windowValue))) {
+    missingFields.push('name');
+  }
+
   const parsedFraction = parseRemainingFractionDetailed(bucket.remaining_fraction);
   const remainingFraction = parsedFraction.value;
   const invalidFields: string[] = [];
