@@ -38,23 +38,44 @@ function readOptionalString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+type ParsedRemainingFraction =
+  | { value: number; kind: 'valid' }
+  | { value: null; kind: 'missing' | 'invalid' };
+
 /**
- * Parses `remaining_fraction` strictly without turning `null`, `undefined`, `""`,
- * booleans, or non-numeric strings into `0`.
+ * Classifies and parses `remaining_fraction` strictly in [0, 1], distinguishing
+ * omitted/blank values (`missing`) from malformed or out-of-range values (`invalid`)
+ * without ever turning them into `0` or clamping invalid values into valid percentages.
+ */
+function parseRemainingFractionDetailed(value: unknown): ParsedRemainingFraction {
+  if (value === undefined || value === null) {
+    return { value: null, kind: 'missing' };
+  }
+  let parsed: number;
+  if (typeof value === 'number') {
+    parsed = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      return { value: null, kind: 'missing' };
+    }
+    parsed = Number(trimmed);
+  } else {
+    return { value: null, kind: 'invalid' };
+  }
+
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+    return { value: null, kind: 'invalid' };
+  }
+  return { value: parsed === 0 ? 0 : parsed, kind: 'valid' };
+}
+
+/**
+ * Parses `remaining_fraction` strictly in [0, 1] without turning `null`, `undefined`,
+ * `""`, booleans, non-numeric strings, or out-of-range numbers into `0` or `1`.
  */
 export function parseRemainingFraction(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return Math.max(0, Math.min(1, value));
-  }
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (trimmed.length === 0) return null;
-    const parsed = Number(trimmed);
-    if (Number.isFinite(parsed)) {
-      return Math.max(0, Math.min(1, parsed));
-    }
-  }
-  return null;
+  return parseRemainingFractionDetailed(value).value;
 }
 
 type ParsedResetTime =
@@ -203,8 +224,15 @@ function normalizeBucket(bucketValue: unknown, groupIndex: number, bucketIndex: 
   if (!windowValue) missingFields.push('window');
 
   const disabled = bucket.disabled === true;
-  const remainingFraction = parseRemainingFraction(bucket.remaining_fraction);
-  if (remainingFraction === null && !disabled) missingFields.push('remaining_fraction');
+  const parsedFraction = parseRemainingFractionDetailed(bucket.remaining_fraction);
+  const remainingFraction = parsedFraction.value;
+  const invalidFields: string[] = [];
+  if (parsedFraction.kind === 'missing' && !disabled) {
+    missingFields.push('remaining_fraction');
+  } else if (parsedFraction.kind === 'invalid' && !disabled) {
+    missingFields.push('remaining_fraction');
+    invalidFields.push('remaining_fraction');
+  }
 
   const parsedReset = parseResetTime(bucket.reset_time);
   // agy 1.5.27+ omits `reset_time` (and <=1.5.26 sent `1970-01-01T00:00:00Z`)
@@ -215,6 +243,9 @@ function normalizeBucket(bucketValue: unknown, groupIndex: number, bucketIndex: 
   const resetTime = parsedReset.kind === 'valid' ? parsedReset.resetTime : null;
   if (parsedReset.kind !== 'valid' && !isUntimedFullBucket && !disabled) {
     missingFields.push('reset_time');
+    if (parsedReset.kind === 'invalid') {
+      invalidFields.push('reset_time');
+    }
   }
 
   const description = readOptionalString(bucket.description);
@@ -228,9 +259,10 @@ function normalizeBucket(bucketValue: unknown, groupIndex: number, bucketIndex: 
     ...(disabled ? { disabled: true } : {}),
     ...(modelScope ? { modelScope } : {}),
     remainingFraction,
-    remainingPercent: remainingFraction === null ? null : Math.round(remainingFraction * 100),
+    remainingPercent: remainingFraction === null ? null : remainingFraction * 100,
     resetTime,
     missingFields,
+    ...(invalidFields.length > 0 ? { invalidFields } : {}),
   };
 }
 

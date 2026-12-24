@@ -5,7 +5,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  formatProgressBarWidth,
+  formatRemainingPercent,
   formatResetCountdown,
+  getBucketTone,
   getLocaleCopy,
   renderPluginView,
   type PluginViewState,
@@ -112,17 +115,250 @@ test('renderPluginView displays normal quota, 0% quota, and missing fields disti
   assert.match(html, /Claude and GPT models/);
   assert.match(html, /5 小时滑动窗口限额/);
   assert.match(html, /周配额/);
-  assert.match(html, /剩余 99%/);
+  assert.match(html, /剩余 99\.0000%/);
   assert.match(html, /4 小时 42 分钟后重置/);
-  assert.match(html, /剩余 0%/);
+  assert.match(html, /剩余 0\.0000%/);
   assert.match(html, /6 天 0 小时后重置/);
 
-  // Missing field bucket MUST render "数据缺失" + missing track, NOT "剩余 0%".
+  // Missing field bucket MUST render "数据缺失" + missing track, NOT "剩余 0.0000%".
   const missingBucketSlice = html.slice(html.indexOf('data-bucket-id="3p-5h"'));
   assert.match(missingBucketSlice, /数据缺失/);
   assert.match(missingBucketSlice, /ag-track-missing/);
   assert.match(missingBucketSlice, /重置时间缺失/);
-  assert.equal(/剩余 0%/.test(missingBucketSlice), false);
+  assert.equal(/剩余 0(?:\.0000)?%/.test(missingBucketSlice), false);
+});
+
+test('formatRemainingPercent and formatProgressBarWidth satisfy 4-decimal precision and boundary rules', () => {
+  // Specification examples
+  assert.equal(formatRemainingPercent(1), '100.0000%');
+  assert.equal(formatRemainingPercent(0.87654321), '87.6543%');
+  assert.equal(formatRemainingPercent(0.12345678), '12.3457%');
+  assert.equal(formatRemainingPercent(0.006505088414996862), '0.6505%');
+  assert.equal(formatRemainingPercent(0.000001), '0.0001%');
+  assert.equal(formatRemainingPercent(0), '0.0000%');
+
+  // Real CLI sample precision
+  assert.equal(formatRemainingPercent(0.9469022154808044), '94.6902%');
+  assert.equal(formatRemainingPercent(0.7966328263282776), '79.6633%');
+
+  // Exact decimal half-up rounding midpoints and integer-digit carry boundaries
+  assert.equal(formatRemainingPercent(0.1234565), '12.3457%');
+  assert.equal(formatRemainingPercent(0.0000005), '0.0001%');
+  assert.equal(formatRemainingPercent(0.0099995), '1.0000%');
+  assert.equal(formatRemainingPercent(0.0999995), '10.0000%');
+  assert.equal(formatRemainingPercent(0.99999949), '99.9999%');
+
+  // Tiny positive (< 0.00005%) must show <0.0001%, never 0.0000%
+  assert.equal(formatRemainingPercent(0.00000049), '<0.0001%');
+  assert.equal(formatRemainingPercent(0.0000004999999), '<0.0001%');
+  assert.equal(formatRemainingPercent(1e-9), '<0.0001%');
+  assert.equal(formatRemainingPercent(Number.MIN_VALUE), '<0.0001%');
+
+  // Below 100% but rounding to 100.0000% must show >99.9999%, never 100.0000%
+  assert.equal(formatRemainingPercent(0.9999995), '>99.9999%');
+  assert.equal(formatRemainingPercent(0.9999999), '>99.9999%');
+  assert.equal(formatRemainingPercent(0.9999999999), '>99.9999%');
+
+  // Missing / invalid values return null
+  assert.equal(formatRemainingPercent(null), null);
+  assert.equal(formatRemainingPercent(undefined), null);
+  assert.equal(formatRemainingPercent(Number.NaN), null);
+  assert.equal(formatRemainingPercent(Number.POSITIVE_INFINITY), null);
+  assert.equal(formatRemainingPercent(-0.0001), null);
+  assert.equal(formatRemainingPercent(1.0001), null);
+
+  // Progress bar width uses actual ratio without integer rounding or scientific notation
+  assert.equal(formatProgressBarWidth(0), '0%');
+  assert.equal(formatProgressBarWidth(1), '100%');
+  assert.equal(formatProgressBarWidth(0.5), '50%');
+  assert.equal(formatProgressBarWidth(0.9469022154808044), '94.69022155%');
+  assert.equal(formatProgressBarWidth(0.006505088414996862), '0.65050884%');
+  assert.equal(formatProgressBarWidth(0.000001), '0.0001%');
+  assert.equal(/e/i.test(formatProgressBarWidth(1e-9)), false);
+  // Defensive handling for direct callers passing non-finite or negative values
+  assert.equal(formatProgressBarWidth(Number.NaN), '0%');
+  assert.equal(formatProgressBarWidth(Number.POSITIVE_INFINITY), '0%');
+  assert.equal(formatProgressBarWidth(Number.NEGATIVE_INFINITY), '0%');
+  assert.equal(formatProgressBarWidth(-0.5), '0%');
+});
+
+test('renderPluginView handles nameless disabled buckets and direct malformed QuotaBucket inputs consistently', () => {
+  // Disabled bucket missing name, description, and remainingFraction must not show missing-fraction hint.
+  const disabledHtml = renderPluginView(
+    baseState({
+      quota: {
+        updatedAt: '2026-12-24T18:00:00.000Z',
+        partitioning: 'model-family',
+        groups: [
+          {
+            name: 'Claude and GPT models',
+            missingFields: [],
+            buckets: [
+              {
+                id: '3p-5h',
+                name: null,
+                window: '5h',
+                disabled: true,
+                remainingFraction: null,
+                resetTime: null,
+                missingFields: [],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    baseContext({ locale: 'zh-CN' }),
+    NOW,
+  );
+  assert.match(disabledHtml, /暂不适用/);
+  assert.doesNotMatch(disabledHtml, /响应缺少剩余额度字段|响应中的剩余额度数值无效|字段不完整/);
+
+  // Direct QuotaBucket with malformed resetTime or invalidFields['reset_time'] keeps group badge & bucket consistent.
+  const malformedCases = [
+    { remainingFraction: 0.5, resetTime: 'not-a-date', missingFields: [] as string[] },
+    { remainingFraction: 0.5, resetTime: '1970-01-01T00:00:00Z', missingFields: [] as string[] },
+    { remainingFraction: 1, resetTime: 'not-a-date', missingFields: [] as string[] },
+    { remainingFraction: 1, resetTime: null, missingFields: [] as string[], invalidFields: ['reset_time'] },
+  ];
+  for (const bucketOverrides of malformedCases) {
+    const html = renderPluginView(
+      baseState({
+        quota: {
+          updatedAt: '2026-12-24T18:00:00.000Z',
+          partitioning: 'model-family',
+          groups: [
+            {
+              name: 'Direct Group',
+              missingFields: [],
+              buckets: [
+                {
+                  id: 'direct-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  ...bucketOverrides,
+                },
+              ],
+            },
+          ],
+        },
+      }),
+      baseContext({ locale: 'zh-CN' }),
+      NOW,
+    );
+    assert.match(html, /重置时间缺失/);
+    assert.match(html, /字段不完整/);
+    assert.equal(html.includes('满额（未开始计时）'), false);
+  }
+});
+
+test('renderPluginView renders 4-decimal percentages, boundary guards, exact bar widths, and invalid vs missing states across locales', () => {
+  const normalized = normalizeQuotaPayload(
+    {
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              description: 'Models within this group: Gemini Neon',
+              buckets: [
+                {
+                  id: 'gemini-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 0.9469022154808044,
+                  reset_time: '2026-12-14T12:15:25Z',
+                },
+                {
+                  id: 'gemini-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.0000004,
+                  reset_time: '2026-12-08T16:42:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Dynamic Future Models',
+              description: 'Future group',
+              buckets: [
+                {
+                  id: 'future-near-full',
+                  name: 'Near Full Window',
+                  window: 'daily',
+                  remaining_fraction: 0.9999998,
+                  reset_time: '2026-12-09T12:00:00Z',
+                },
+                {
+                  id: 'future-invalid',
+                  name: 'Invalid Fraction Window',
+                  window: 'custom',
+                  remaining_fraction: -0.5,
+                  reset_time: '2026-12-09T12:00:00Z',
+                },
+                {
+                  id: 'future-missing',
+                  name: 'Missing Fraction Window',
+                  window: 'custom2',
+                  reset_time: '2026-12-09T12:00:00Z',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+    NOW,
+  );
+
+  assert.equal(normalized.ok, true);
+
+  const zhHtml = renderPluginView(baseState({ quota: normalized.quota }), baseContext({ locale: 'zh-CN' }), NOW);
+  assert.match(zhHtml, /剩余 94\.6902%/);
+  assert.match(zhHtml, /width:94\.69022155%/);
+  assert.match(zhHtml, /剩余 &lt;0\.0001%/);
+  assert.match(zhHtml, /剩余 &gt;99\.9999%/);
+  // Tiny positive remaining must NOT trigger the depleted badge on Gemini Models.
+  const geminiSection = zhHtml.slice(
+    zhHtml.indexOf('data-group-name="Gemini Models"'),
+    zhHtml.indexOf('data-group-name="Dynamic Future Models"'),
+  );
+  assert.equal(/额度已耗尽/.test(geminiSection), false);
+  // Invalid numeric value vs omitted field must be explicitly distinguished.
+  const invalidSlice = zhHtml.slice(
+    zhHtml.indexOf('data-bucket-id="future-invalid"'),
+    zhHtml.indexOf('data-bucket-id="future-missing"'),
+  );
+  assert.match(invalidSlice, /data-fraction-state="invalid"/);
+  assert.match(invalidSlice, /数值无效/);
+  const missingSlice = zhHtml.slice(zhHtml.indexOf('data-bucket-id="future-missing"'));
+  assert.match(missingSlice, /data-fraction-state="missing"/);
+  assert.match(missingSlice, /数据缺失/);
+
+  const enHtml = renderPluginView(baseState({ quota: normalized.quota }), baseContext({ locale: 'en-US' }), NOW);
+  assert.match(enHtml, /94\.6902% left/);
+  assert.match(enHtml, /&lt;0\.0001% left/);
+  assert.match(enHtml, /&gt;99\.9999% left/);
+  assert.match(enHtml, /Invalid value/);
+  assert.match(enHtml, /Unavailable/);
+
+  // Color thresholds must use raw remainingFraction (not rounded integer).
+  const palette = {
+    bg: '', card: '', cardSubtle: '', innerCard: '', border: '', borderSoft: '', text: '',
+    muted: '#muted', primary: '', primarySoft: '', primaryBorder: '',
+    emerald: '#emerald', emeraldTrack: '', amber: '#amber', amberSoft: '', amberBorder: '', amberTrack: '',
+    rose: '#rose', roseSoft: '', roseBorder: '', roseTrack: '',
+    missingTrack: '#missing', missingStripe: '', barAccent: '', barHover: '', gridLine: '', hoverBg: '',
+  };
+  assert.equal(getBucketTone(0.15, palette).bar, '#rose');
+  assert.equal(getBucketTone(0.150001, palette).bar, '#amber');
+  assert.equal(getBucketTone(0.4, palette).bar, '#amber');
+  assert.equal(getBucketTone(0.400001, palette).bar, '#emerald');
+  assert.equal(getBucketTone(0.0000001, palette).bar, '#rose');
+  assert.equal(getBucketTone(-0.1, palette).missing, true);
+  assert.equal(getBucketTone(1.1, palette).missing, true);
 });
 
 test('renderPluginView renders clear error states for NOT_LOGGED_IN and TIMEOUT without showing 0%', () => {
@@ -135,7 +371,7 @@ test('renderPluginView renders clear error states for NOT_LOGGED_IN and TIMEOUT 
   );
   assert.match(notLoggedInHtml, /data-error-code="NOT_LOGGED_IN"/);
   assert.match(notLoggedInHtml, /Antigravity 账号未登录或会话已过期/);
-  assert.equal(/剩余 0%/.test(notLoggedInHtml), false);
+  assert.equal(/剩余 0(?:\.0000)?%/.test(notLoggedInHtml), false);
 
   const timeoutHtml = renderPluginView(
     baseState({
@@ -146,7 +382,7 @@ test('renderPluginView renders clear error states for NOT_LOGGED_IN and TIMEOUT 
   );
   assert.match(timeoutHtml, /data-error-code="TIMEOUT"/);
   assert.match(timeoutHtml, /Quota query timed out/);
-  assert.equal(/0% left/.test(timeoutHtml), false);
+  assert.equal(/0(?:\.0000)?% left/.test(timeoutHtml), false);
 });
 
 test('renderPluginView renders 30-day session token activity KPIs and bars without an active session', () => {
@@ -231,7 +467,7 @@ test('renderPluginView displays full 100% untimed buckets cleanly without partia
   );
 
   assert.match(html, /Claude and GPT models/);
-  assert.match(html, /剩余 100%/);
+  assert.match(html, /剩余 100\.0000%/);
   assert.match(html, /满额（未开始计时）/);
   assert.match(html, /ag-reset-untimed/);
   assert.equal(/字段不完整/.test(html), false);
@@ -257,10 +493,11 @@ test('Claude/GPT weekly exhaustion keeps the weekly countdown and marks the disa
     assert.equal(result.ok, true);
     const html = renderPluginView(baseState({ quota: result.quota }), baseContext(), NOW);
     assert.match(html, /额度已耗尽/);
+    assert.match(html, /剩余 0\.0000%/);
     assert.match(html, /6 天 0 小时后重置/);
     assert.equal(html.includes('暂不适用'), bucket.disabled);
     assert.equal(html.includes('4 小时 42 分钟后重置'), 'reset_time' in bucket);
-    assert.doesNotMatch(html, /字段不完整|重置时间缺失|剩余 100%/);
+    assert.doesNotMatch(html, /字段不完整|重置时间缺失|剩余 100(?:\.0000)?%/);
   }
 });
 

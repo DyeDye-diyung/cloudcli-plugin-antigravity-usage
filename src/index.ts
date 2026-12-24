@@ -78,9 +78,11 @@ type LocaleCopy = {
   weeklyWindowAllModels: string;
   weeklyWindowScoped: (scope: string) => string;
   cycleWindow: string;
-  remainingPercent: (percent: number) => string;
+  remainingPercent: (percentText: string) => string;
   dataMissing: string;
+  invalidValue: string;
   missingFractionHint: string;
+  invalidFractionHint: string;
   resetSoon: string;
   resetUnknown: string;
   fullUntimed: string;
@@ -204,9 +206,11 @@ export function getLocaleCopy(locale?: string): LocaleCopy {
       weeklyWindowAllModels: '周配额（所有模型）',
       weeklyWindowScoped: (scope) => `周配额（${scope}）`,
       cycleWindow: '周期调用限额',
-      remainingPercent: (percent) => `剩余 ${percent}%`,
+      remainingPercent: (percentText) => `剩余 ${percentText}`,
       dataMissing: '数据缺失',
+      invalidValue: '数值无效',
       missingFractionHint: '响应缺少剩余额度字段',
+      invalidFractionHint: '响应中的剩余额度数值无效',
       resetSoon: '即将重置',
       resetUnknown: '重置时间缺失',
       fullUntimed: '满额（未开始计时）',
@@ -299,9 +303,11 @@ export function getLocaleCopy(locale?: string): LocaleCopy {
     weeklyWindowAllModels: 'Weekly Quota (All Models)',
     weeklyWindowScoped: (scope) => `Weekly Quota (${scope})`,
     cycleWindow: 'Cycle Call Quota',
-    remainingPercent: (percent) => `${percent}% left`,
+    remainingPercent: (percentText) => `${percentText} left`,
     dataMissing: 'Unavailable',
+    invalidValue: 'Invalid value',
     missingFractionHint: 'Remaining quota field missing in response',
+    invalidFractionHint: 'Invalid remaining quota value in response',
     resetSoon: 'Resetting soon',
     resetUnknown: 'Reset time missing',
     fullUntimed: 'Full (timer not started)',
@@ -432,6 +438,74 @@ function getPalette(dark: boolean): ThemePalette {
   };
 }
 
+function normalizeDisplayFraction(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    return null;
+  }
+  return value === 0 ? 0 : value;
+}
+
+/**
+ * Rounds a fraction strictly in (0, 1) to millionths (1e-6, i.e., 0.0001%) using
+ * exact decimal half-up rounding on ECMAScript's shortest decimal representation,
+ * avoiding IEEE-754 binary rounding drift at half-way midpoints such as 0.00005%
+ * or 99.99995%.
+ */
+function roundFractionHalfUpToMicros(fraction: number): number {
+  const [mantissa, expPart] = fraction.toExponential().split('e');
+  const exp = Number(expPart);
+  const digits = mantissa.replace('.', '');
+  const intLen = 1 + exp + 6;
+  if (intLen < 0) return 0;
+  if (intLen === 0) {
+    return digits[0] >= '5' ? 1 : 0;
+  }
+  const padded = digits.padEnd(intLen + 1, '0');
+  let intVal = Number(padded.slice(0, intLen));
+  if (padded[intLen] >= '5') {
+    intVal += 1;
+  }
+  return intVal;
+}
+
+/**
+ * Formats a raw `remainingFraction` in [0, 1] into a 4-decimal percentage string
+ * (`0.0000%` – `100.0000%`), preserving boundary semantics:
+ * - exact `0` -> `0.0000%`
+ * - exact `1` -> `100.0000%`
+ * - `0 < fraction < 0.00005%` -> `<0.0001%`
+ * - `fraction < 1` rounding to `100.0000%` -> `>99.9999%`
+ * - missing / invalid / out-of-range -> `null`
+ */
+export function formatRemainingPercent(fraction: number | null | undefined): string | null {
+  const valid = normalizeDisplayFraction(fraction);
+  if (valid === null) return null;
+  if (valid === 0) return '0.0000%';
+  if (valid === 1) return '100.0000%';
+
+  const micros = roundFractionHalfUpToMicros(valid);
+  if (micros <= 0) return '<0.0001%';
+  if (micros >= 1_000_000) return '>99.9999%';
+
+  const whole = Math.floor(micros / 10_000);
+  const frac = String(micros % 10_000).padStart(4, '0');
+  return `${whole}.${frac}%`;
+}
+
+/**
+ * Converts a validated raw `remainingFraction` in [0, 1] into a CSS percentage
+ * width using the actual remaining ratio without integer rounding or scientific notation.
+ */
+export function formatProgressBarWidth(fraction: number): string {
+  if (!Number.isFinite(fraction) || fraction <= 0) return '0%';
+  if (fraction >= 1) return '100%';
+  const trimmed = (fraction * 100)
+    .toFixed(8)
+    .replace(/(\.\d*?[1-9])0+$/, '$1')
+    .replace(/\.0+$/, '');
+  return `${trimmed}%`;
+}
+
 export function formatTokens(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return '—';
   if (value < 1_000) return String(Math.round(value));
@@ -501,7 +575,8 @@ export function getBucketTone(
   fraction: number | null,
   palette: ThemePalette,
 ): { bar: string; text: string; track: string; missing: boolean } {
-  if (fraction === null) {
+  const validFraction = normalizeDisplayFraction(fraction);
+  if (validFraction === null) {
     return {
       bar: 'transparent',
       text: palette.muted,
@@ -509,7 +584,7 @@ export function getBucketTone(
       missing: true,
     };
   }
-  if (fraction <= 0.15) {
+  if (validFraction <= 0.15) {
     return {
       bar: palette.rose,
       text: palette.rose,
@@ -517,7 +592,7 @@ export function getBucketTone(
       missing: false,
     };
   }
-  if (fraction <= 0.4) {
+  if (validFraction <= 0.4) {
     return {
       bar: palette.amber,
       text: palette.amber,
@@ -567,6 +642,13 @@ function sortBuckets(buckets: QuotaBucket[]): QuotaBucket[] {
   });
 }
 
+function isResetTimeFlaggedMissing(bucket: QuotaBucket): boolean {
+  return (
+    bucket.missingFields.includes('reset_time') ||
+    Boolean(bucket.invalidFields?.includes('reset_time'))
+  );
+}
+
 function renderBucketCard(
   bucket: QuotaBucket,
   palette: ThemePalette,
@@ -574,7 +656,13 @@ function renderBucketCard(
   hasScopedWeekly: boolean,
   nowMs: number,
 ): string {
-  const tone = getBucketTone(bucket.remainingFraction, palette);
+  const validFraction = normalizeDisplayFraction(bucket.remainingFraction);
+  const isInvalidFraction =
+    validFraction === null &&
+    (Boolean(bucket.invalidFields?.includes('remaining_fraction')) ||
+      (bucket.remainingFraction !== null && bucket.remainingFraction !== undefined));
+  const formattedPercent = formatRemainingPercent(validFraction);
+  const tone = getBucketTone(validFraction, palette);
   const icon = isFiveHourBucket(bucket)
     ? ICON_CLOCK
     : isWeeklyBucket(bucket)
@@ -582,27 +670,30 @@ function renderBucketCard(
       : ICON_GAUGE;
   const label = resolveBucketLabel(bucket, copy, hasScopedWeekly);
   const countdown = formatResetCountdown(bucket.resetTime, copy, nowMs, {
-    remainingFraction: bucket.remainingFraction,
-    isResetTimeMissing: bucket.missingFields.includes('reset_time'),
+    remainingFraction: validFraction,
+    isResetTimeMissing: isResetTimeFlaggedMissing(bucket),
   });
+  const missingStatusLabel = isInvalidFraction ? copy.invalidValue : copy.dataMissing;
   const description =
     bucket.description ??
     bucket.name ??
-    (bucket.remainingFraction === null ? copy.missingFractionHint : '');
+    (!bucket.disabled && validFraction === null
+      ? (isInvalidFraction ? copy.invalidFractionHint : copy.missingFractionHint)
+      : '');
 
   const rightMetric =
     bucket.disabled
       ? `<span class="ag-pill ag-pill-neutral">${escapeHtml(copy.windowDisabled)}</span>`
-      : bucket.remainingPercent !== null
-      ? `<span class="ag-percent" style="color:${tone.text}">${escapeHtml(copy.remainingPercent(bucket.remainingPercent))}</span>`
-      : `<span class="ag-missing-pill">${escapeHtml(copy.dataMissing)}</span>`;
+      : formattedPercent !== null
+      ? `<span class="ag-percent" style="color:${tone.text}">${escapeHtml(copy.remainingPercent(formattedPercent))}</span>`
+      : `<span class="ag-missing-pill" data-fraction-state="${isInvalidFraction ? 'invalid' : 'missing'}">${escapeHtml(missingStatusLabel)}</span>`;
 
   const progressBar =
     bucket.disabled
       ? ''
-      : bucket.remainingPercent !== null
-      ? `<div class="ag-track" style="background:${tone.track}"><div class="ag-fill" style="width:${bucket.remainingPercent}%;background:${tone.bar}"></div></div>`
-      : `<div class="ag-track ag-track-missing" aria-label="${escapeHtml(copy.dataMissing)}"></div>`;
+      : validFraction !== null
+      ? `<div class="ag-track" style="background:${tone.track}"><div class="ag-fill" style="width:${formatProgressBarWidth(validFraction)};background:${tone.bar}"></div></div>`
+      : `<div class="ag-track ag-track-missing" aria-label="${escapeHtml(missingStatusLabel)}"></div>`;
 
   const resetClass = countdown.isMissing
     ? 'ag-reset ag-reset-missing'
@@ -619,7 +710,7 @@ function renderBucketCard(
       <div class="ag-bucket-top">
         <div class="ag-bucket-title-wrap">
           <span class="ag-bucket-icon">${icon}</span>
-          <span class="ag-bucket-title">${escapeHtml(label)}</span>
+          <span class="ag-bucket-title" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
         </div>
         ${rightMetric}
       </div>
@@ -642,15 +733,19 @@ function renderGroupCard(
   const hasScopedWeekly = sortedBuckets.some((bucket) => isWeeklyBucket(bucket) && Boolean(bucket.modelScope));
   const hasMissing =
     group.missingFields.length > 0 ||
-    sortedBuckets.some(
-      (bucket) =>
-        bucket.missingFields.length > 0 ||
-        (!bucket.disabled && (
-          bucket.remainingFraction === null ||
-          (bucket.resetTime === null && bucket.remainingFraction < 1)
-        )),
-    );
-  const hasDepleted = sortedBuckets.some((bucket) => !bucket.disabled && bucket.remainingFraction === 0);
+    sortedBuckets.some((bucket) => {
+      if (bucket.missingFields.length > 0 || (bucket.invalidFields?.length ?? 0) > 0) return true;
+      if (bucket.disabled) return false;
+      const validFraction = normalizeDisplayFraction(bucket.remainingFraction);
+      if (validFraction === null) return true;
+      return formatResetCountdown(bucket.resetTime, copy, nowMs, {
+        remainingFraction: validFraction,
+        isResetTimeMissing: isResetTimeFlaggedMissing(bucket),
+      }).isMissing;
+    });
+  const hasDepleted = sortedBuckets.some(
+    (bucket) => !bucket.disabled && normalizeDisplayFraction(bucket.remainingFraction) === 0,
+  );
 
   let badgeHtml = `<span class="ag-pill ag-pill-neutral">${escapeHtml(copy.groupWindowsCount(sortedBuckets.length))}</span>`;
   if (hasMissing) {
@@ -959,7 +1054,7 @@ function buildStylesheet(p: ThemePalette): string {
     .ag-title{margin:0;font-size:1.15rem;font-weight:700;letter-spacing:-.02em;line-height:1.25}
     .ag-subtitle{margin:2px 0 0;font-size:.78rem;color:${p.muted};line-height:1.4}
     .ag-header-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-    .ag-updated{display:inline-flex;align-items:center;gap:6px;font-size:.74rem;color:${p.muted};font-family:${MONO}}
+    .ag-updated{display:inline-flex;align-items:center;gap:6px;font-size:.74rem;color:${p.muted};font-family:${MONO};font-variant-numeric:tabular-nums}
     .ag-cache-tag{font-family:${SANS};font-size:.66rem;padding:1px 6px;border-radius:999px;border:1px solid ${p.border};background:${p.card};color:${p.muted}}
     .ag-btn{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:9px;border:1px solid ${p.border};background:${p.card};color:${p.text};font:inherit;font-size:.78rem;font-weight:500;cursor:pointer;transition:background .15s ease,border-color .15s ease,opacity .15s ease}
     .ag-btn:hover:not(:disabled){background:${p.hoverBg};border-color:${p.muted}}
@@ -995,18 +1090,18 @@ function buildStylesheet(p: ThemePalette): string {
     .ag-group-empty{font-size:.78rem;color:${p.muted};padding:6px 2px}
     .ag-bucket{display:flex;flex-direction:column;gap:8px;padding:12px 14px;border-radius:12px;border:1px solid ${p.borderSoft};background:${p.innerCard}}
     .ag-bucket-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
-    .ag-bucket-title-wrap{display:flex;align-items:center;gap:8px;min-width:0}
+    .ag-bucket-title-wrap{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto}
     .ag-bucket-icon{width:15px;height:15px;color:${p.muted};flex-shrink:0;display:inline-flex}
     .ag-bucket-icon svg{width:15px;height:15px}
     .ag-bucket-title{font-size:.8rem;font-weight:600;color:${p.text};white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    .ag-percent{font-family:${MONO};font-size:.8rem;font-weight:700;flex-shrink:0}
-    .ag-missing-pill{font-family:${MONO};font-size:.72rem;font-weight:650;padding:2px 8px;border-radius:999px;background:${p.amberSoft};border:1px solid ${p.amberBorder};color:${p.amber};flex-shrink:0}
+    .ag-percent{font-family:${MONO};font-variant-numeric:tabular-nums;font-size:.8rem;font-weight:700;flex-shrink:0;white-space:nowrap;text-align:right;min-width:14ch}
+    .ag-missing-pill{font-family:${MONO};font-size:.72rem;font-weight:650;padding:2px 8px;border-radius:999px;background:${p.amberSoft};border:1px solid ${p.amberBorder};color:${p.amber};flex-shrink:0;white-space:nowrap}
     .ag-track{height:8px;width:100%;border-radius:999px;overflow:hidden}
     .ag-fill{height:100%;border-radius:999px;transition:width .4s ease}
     .ag-track-missing{background:repeating-linear-gradient(-45deg,${p.missingTrack},${p.missingTrack} 6px,${p.missingStripe} 6px,${p.missingStripe} 12px);border:1px dashed ${p.border}}
     .ag-bucket-bottom{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:.72rem;color:${p.muted}}
     .ag-bucket-desc{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .ag-reset{flex-shrink:0;font-weight:550;color:${p.text};opacity:.88}
+    .ag-reset{flex-shrink:0;font-weight:550;color:${p.text};opacity:.88;font-variant-numeric:tabular-nums;white-space:nowrap}
     .ag-reset-missing{color:${p.amber};opacity:1}
     .ag-reset-untimed{color:${p.muted};font-weight:500;opacity:1}
 
@@ -1076,6 +1171,12 @@ function buildStylesheet(p: ThemePalette): string {
       .ag-header{flex-direction:column;align-items:stretch}
       .ag-header-controls{justify-content:space-between}
       .ag-group-toggle span:first-child{display:none}
+      .ag-bucket{padding:11px 12px}
+      .ag-bucket-top{flex-wrap:wrap;row-gap:4px}
+      .ag-bucket-title-wrap{flex:0 1 auto;max-width:100%}
+      .ag-bucket-title{min-width:0;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
+      .ag-percent,.ag-missing-pill,.ag-bucket-top .ag-pill{margin-left:auto;min-width:0}
+      .ag-reset{white-space:normal}
     }
   </style>`;
 }

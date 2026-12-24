@@ -23,12 +23,14 @@ export type QuotaBucket = {
   disabled?: true;
   /** Remaining fraction in [0, 1], or null when missing/invalid in the upstream payload. */
   remainingFraction: number | null;
-  /** Rounded percentage in [0, 100], or null when remainingFraction is missing. */
-  remainingPercent: number | null;
+  /** Unrounded percentage in [0, 100] derived from remainingFraction, or null when missing/invalid. */
+  remainingPercent?: number | null;
   /** ISO-8601 reset timestamp, or null when missing/invalid. */
   resetTime: string | null;
   /** Names of expected upstream fields that were missing or malformed. */
   missingFields: string[];
+  /** Subset of fields that were present in the upstream payload but contained invalid values. */
+  invalidFields?: string[];
 };
 
 export type QuotaGroup = {

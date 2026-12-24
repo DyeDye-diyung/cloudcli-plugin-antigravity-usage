@@ -71,14 +71,74 @@ test('normalizeQuotaPayload parses normal Gemini and Claude/GPT model groups and
   assert.equal(result.ok, true);
   assert.equal(result.quota.groups.length, 2);
   assert.equal(result.quota.groups[0]?.name, 'Gemini Models');
-  assert.equal(result.quota.groups[0]?.buckets[0]?.remainingPercent, 100);
-  assert.equal(result.quota.groups[0]?.buckets[1]?.remainingPercent, 98);
+  assert.equal(result.quota.groups[0]?.buckets[0]?.remainingFraction, 0.995);
+  assert.equal(result.quota.groups[0]?.buckets[0]?.remainingPercent, 99.5);
+  assert.equal(result.quota.groups[0]?.buckets[1]?.remainingFraction, 0.982);
+  assert.equal(result.quota.groups[0]?.buckets[1]?.remainingPercent, 98.2);
   assert.deepEqual(result.quota.groups[0]?.buckets[1]?.missingFields, []);
   assert.equal(result.quota.groups[1]?.name, 'Claude and GPT models');
   // Epoch-0 placeholder on an untouched 100% bucket normalizes to null without missing_fields.
   assert.equal(result.quota.groups[1]?.buckets[0]?.resetTime, null);
   assert.deepEqual(result.quota.groups[1]?.buckets[0]?.missingFields, []);
   assert.equal(result.quota.updatedAt, '2026-12-08T12:00:00.000Z');
+});
+
+test('normalizeQuotaPayload preserves raw remaining_fraction precision without premature rounding', () => {
+  const result = normalizeQuotaPayload(
+    {
+      status: 'SUCCESS',
+      response: 'Gemini Models\tWeekly Limit Remaining\t95%\t2026-12-31T15:11:34Z\nGemini Models\tFive Hour Limit Remaining\t1%\t2026-12-24T20:34:07Z',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  remaining_fraction: 0.9469022154808044,
+                  reset_time: '2026-12-31T15:11:34Z',
+                },
+                {
+                  id: 'gemini-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.006505088414996862,
+                  reset_time: '2026-12-24T20:34:07Z',
+                },
+                {
+                  id: 'gemini-tiny',
+                  name: 'Tiny Limit Remaining',
+                  window: 'custom',
+                  remaining_fraction: 0.0000004,
+                  reset_time: '2026-12-24T20:34:07Z',
+                },
+                {
+                  id: 'gemini-near-full',
+                  name: 'Near Full Remaining',
+                  window: 'custom2',
+                  remaining_fraction: 0.9999999,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+    NOW,
+  );
+
+  assert.equal(result.ok, true);
+  const buckets = result.quota.groups[0]?.buckets ?? [];
+  assert.equal(buckets[0]?.remainingFraction, 0.9469022154808044);
+  assert.equal(buckets[1]?.remainingFraction, 0.006505088414996862);
+  assert.equal(buckets[2]?.remainingFraction, 0.0000004);
+  assert.equal(buckets[3]?.remainingFraction, 0.9999999);
+  // Near-full (< 1) without reset_time is NOT treated as an untouched 100% bucket.
+  assert.ok(buckets[3]?.missingFields.includes('reset_time'));
 });
 
 test('normalizeQuotaPayload treats omitted or epoch-0 reset_time on 100% buckets as untimed, not missing', () => {
@@ -180,16 +240,26 @@ test('normalizeQuotaPayload preserves genuine 0% without marking remaining_fract
   assert.deepEqual(bucket?.missingFields, []);
 });
 
-test('normalizeQuotaPayload keeps missing or malformed fields as null instead of coercing to 0%', () => {
+test('normalizeQuotaPayload keeps missing or invalid numeric fields as null instead of coercing to 0% or 100%', () => {
   assert.equal(parseRemainingFraction(undefined), null);
   assert.equal(parseRemainingFraction(null), null);
   assert.equal(parseRemainingFraction(''), null);
   assert.equal(parseRemainingFraction('   '), null);
   assert.equal(parseRemainingFraction('not-a-number'), null);
   assert.equal(parseRemainingFraction(false), null);
+  assert.equal(parseRemainingFraction(true), null);
   assert.equal(parseRemainingFraction(Number.NaN), null);
+  assert.equal(parseRemainingFraction(Number.POSITIVE_INFINITY), null);
+  assert.equal(parseRemainingFraction(Number.NEGATIVE_INFINITY), null);
+  assert.equal(parseRemainingFraction(-0.0001), null);
+  assert.equal(parseRemainingFraction(-1), null);
+  assert.equal(parseRemainingFraction(1.0001), null);
+  assert.equal(parseRemainingFraction(100), null);
   assert.equal(parseRemainingFraction(0), 0);
+  assert.equal(Object.is(parseRemainingFraction(-0), 0), true);
   assert.equal(parseRemainingFraction('0'), 0);
+  assert.equal(parseRemainingFraction('0.006505088414996862'), 0.006505088414996862);
+  assert.equal(parseRemainingFraction(1), 1);
 
   const result = normalizeQuotaPayload(
     {
@@ -212,6 +282,27 @@ test('normalizeQuotaPayload keeps missing or malformed fields as null instead of
                   name: 'Weekly Limit Remaining',
                   window: 'weekly',
                 },
+                {
+                  id: 'gemini-invalid-neg',
+                  name: 'Invalid Negative',
+                  window: 'custom',
+                  remaining_fraction: -0.25,
+                  reset_time: '2026-12-08T16:00:00Z',
+                },
+                {
+                  id: 'gemini-invalid-over',
+                  name: 'Invalid Over One',
+                  window: 'custom',
+                  remaining_fraction: 1.5,
+                  reset_time: '2026-12-08T16:00:00Z',
+                },
+                {
+                  id: 'gemini-invalid-str',
+                  name: 'Invalid String',
+                  window: 'custom',
+                  remaining_fraction: 'oops',
+                  reset_time: '2026-12-08T16:00:00Z',
+                },
               ],
             },
             {
@@ -233,11 +324,23 @@ test('normalizeQuotaPayload keeps missing or malformed fields as null instead of
   assert.ok(firstBucket?.missingFields.includes('remaining_fraction'));
   assert.ok(firstBucket?.missingFields.includes('reset_time'));
   assert.ok(firstBucket?.missingFields.includes('name'));
+  assert.equal(firstBucket?.invalidFields?.includes('remaining_fraction') ?? false, false);
+  assert.ok(firstBucket?.invalidFields?.includes('reset_time'));
 
   const secondBucket = result.quota.groups[0]?.buckets[1];
   assert.equal(secondBucket?.remainingFraction, null);
   assert.equal(secondBucket?.remainingPercent, null);
   assert.equal(secondBucket?.resetTime, null);
+  assert.equal(secondBucket?.invalidFields, undefined);
+
+  const invalidBuckets = (result.quota.groups[0]?.buckets ?? []).slice(2, 5);
+  assert.equal(invalidBuckets.length, 3);
+  for (const invalidBucket of invalidBuckets) {
+    assert.equal(invalidBucket.remainingFraction, null);
+    assert.equal(invalidBucket.remainingPercent, null);
+    assert.equal(invalidBucket.missingFields.includes('remaining_fraction'), true);
+    assert.equal(invalidBucket.invalidFields?.includes('remaining_fraction'), true);
+  }
 
   assert.equal(result.quota.groups[1]?.name, 'Empty Group');
   assert.deepEqual(result.quota.groups[1]?.buckets, []);
